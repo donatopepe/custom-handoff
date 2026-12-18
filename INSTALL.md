@@ -115,7 +115,7 @@ Le variabili sono lette a runtime ma non esiste un comando per cambiarle: riavvi
 Registrati dall'estensione:
 
 - `/context-guard`: mostra `enabled <bool>; capOverride <n|auto>;` seguiti da stato, profilo, modello, limite effettivo, soglie, stima proiettata vs conteggio canonico, ID sessione, percorsi di stato/lock/log, contatori, protezione git, stato compaction automatica.
-- `/checkpoint <testo>`: scrive lo stato della sessione in `<id>.md` (nella dir di stato) e svuota la cache di rilettura. Il testo deve avere meno di 50 righe, max 16384 byte, iniziare con `# Checkpoint` e contenere esattamente le 5 sezioni non vuote, in quest'ordine: `## Task`, `## Vincoli`, `## Stato`, `## Verifica`, `## Prossimo step`. Il contenuto di `## Task` deve coincidere **esattamente** con un messaggio utente del branch corrente, altrimenti: `UNKNOWN: task anchor cannot be verified; checkpoint not written.`
+- `/checkpoint <testo>`: salva lo stato della sessione in `<id>.md` e svuota la cache di rilettura. È facoltativo: non riduce il contesto, non sblocca un hard stop e non è necessario per continuare dopo `softReset`. Il testo deve avere meno di 50 righe, max 16384 byte, iniziare con `# Checkpoint` e contenere esattamente le 5 sezioni non vuote, in quest'ordine: `## Task`, `## Vincoli`, `## Stato`, `## Verifica`, `## Prossimo step`. Il contenuto di `## Task` deve coincidere **esattamente** con un messaggio utente del branch corrente, altrimenti: `UNKNOWN: task anchor cannot be verified; checkpoint not written.`
 
 Non registrato dall'estensione:
 
@@ -160,8 +160,8 @@ In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/cont
 
 - **Hard stop**: oltre la soglia `hardStop` (88% di default) l'estensione chiama `ctx.abort()` prima della richiesta al provider. È `BEST-EFFORT`: provider custom possono ignorarlo.
 - **Stima token euristica**: byte UTF-8 del JSON dei messaggi + 64 per messaggio, divisi per 4 e arrotondati per eccesso. Non è un tokenizer né un limite garantito: può sottostimare o sovrastimare il payload. Anche `getContextUsage()` usa dati e stime della sessione e non garantisce il conteggio completo del prossimo payload. Immagini/audio/video: `UNKNOWN`.
-- **Media `UNKNOWN`**: se la stima o l'uso canonico non sono verificabili, `/context-guard` mostra `UNKNOWN` e le richieste sono interrotte per sicurezza.
-- **Nessuna proiezione automatica**: il checkpoint non attesta copertura semantica; la proiezione/reset automatico non è implementato (la soglia softReset è solo di reporting e, se superata senza proiezione, blocca la richiesta). Soglie non valide = richieste abortite.
+- **Media `UNKNOWN`**: se la stima del payload non è calcolabile (es. immagini/audio/video) o le soglie non sono valide, le richieste sono interrotte. Un uso canonico assente (es. subito dopo `/compact`) non blocca: conta la stima del payload.
+- **Nessuna proiezione automatica**: il checkpoint non attesta copertura semantica e non riduce il contesto. A `softReset` l'estensione avvisa, ma lascia passare la richiesta; usa `/compact` o `/new` prima dell'hard stop. Soglie non valide = richieste abortite.
 - **`400 context_length_exceeded` / `HTTP 502` da auto-compaction** su sessioni già oltre il cap: la summarization riceve l'intera sessione e fallisce. Non insistere: apri una sessione pulita (`/new`), usa `/checkpoint` prima di saturare, lascia disattivata la compaction automatica (default) o devia la summarization su un modello con finestra più grande.
 - **`No models available`**: stai usando una agent dir vuota (`PI_CODING_AGENT_DIR` o `--agent-dir` sbagliati). Usa quella configurata (`~/.pi/agent` con `models.json`/`auth.json`).
 - **`CTX_GUARD_STATE_DIR must be an absolute path`**: usa un percorso assoluto senza `..`.

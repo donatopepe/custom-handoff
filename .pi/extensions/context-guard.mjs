@@ -321,19 +321,16 @@ export default function contextGuard(pi) {
     const status = limits(ctx, capOf(ctx));
     const canonical = Number.isSafeInteger(status.usage?.tokens) && status.usage.tokens >= 0 ? status.usage.tokens : null;
     const projected = lastEstimate;
-    const unknown = !status.valid || projected === null || (!lastProjected && canonical === null);
+    const unknown = !status.valid || projected === null;
     const hard = projected !== null && projected >= status.thresholds[2] || !lastProjected && canonical !== null && canonical >= status.thresholds[2];
-    const resetBlocked = status.valid && !lastProjected && projected !== null && projected >= status.thresholds[0];
-    if (resetBlocked && !unknown && !hard) {
-      counts.aborts++;
-      notify(ctx, `Context guard softReset: ${lastReason}; verified checkpoint projection unavailable; abort BEST-EFFORT before transport.`, "error");
-      ctx.abort?.();
-    } else if (unknown || hard) {
+    if (unknown || hard) {
       counts.aborts++;
       notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; abort BEST-EFFORT before transport.`, "error");
       ctx.abort?.();
     } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
       notify(ctx, "Context guard: warning threshold reached.", "warning");
+    } else if (projected >= status.thresholds[0] || !lastProjected && canonical !== null && canonical >= status.thresholds[0]) {
+      notify(ctx, "Context guard softReset: no automatic reset; use /compact or /new before the hard stop.", "warning");
     }
   });
 

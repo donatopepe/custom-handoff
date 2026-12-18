@@ -483,26 +483,54 @@ test("image and media requests remain UNKNOWN and fail closed", async () => {
   }
 });
 
-test("softReset projects verified checkpoint on estimated request, not canonical usage", async () => {
+test("unknown canonical usage after /compact does not block a small request", async (t) => {
+  const cwd = await tempDir(join(tmpdir(), "context-guard-post-compact-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const h = harness(usage(null), cwd);
+  assert.equal(await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "s" }, { role: "user", content: "hi" }] }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+});
+
+test("softReset warns without aborting, regardless of checkpoint; hardStop still aborts", async (t) => {
   const cwd = await tempDir(join(tmpdir(), "context-guard-soft-reset-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
   const h = harness(usage(1), cwd);
   const task = "Exact task";
   h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
   const messages = (size) => [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(size) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] }, { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "result" }] }];
-  const above = messages(740000);
-  assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
-  await h.handlers.get("before_provider_request")({}, h.ctx);
-  assert.equal(h.wasAborted(), true);
-  assert.match(h.notifications.at(-1).message, /softReset.*verified checkpoint projection unavailable/);
-  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
-  const below = messages(1000);
-  assert.equal(await h.handlers.get("context_with_system")({ messages: below }, h.ctx), undefined);
-  h.resetAbort();
-  await h.handlers.get("before_provider_request")({}, h.ctx);
+  const request = async (size) => {
+    assert.equal(await h.handlers.get("context_with_system")({ messages: messages(size) }, h.ctx), undefined);
+    await h.handlers.get("before_provider_request")({}, h.ctx);
+  };
+
+  await request(740000); // Estimated usage above softReset and below warn.
   assert.equal(h.wasAborted(), false);
-  assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
-  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.match(h.notifications.at(-1).message, /softReset.*no automatic reset/i);
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
+  await request(740000);
+  assert.equal(h.wasAborted(), false);
+  await request(816000); // Above warn, below hardStop.
+  assert.equal(h.wasAborted(), false);
+  assert.match(h.notifications.at(-1).message, /warning threshold/);
+  await request(958000); // Above hardStop.
   assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /HARD STOP/);
+
+  h.resetAbort();
+  h.setUsage(usage(185000));
+  await request(1000); // Canonical usage, rather than projected size, crosses softReset.
+  assert.equal(h.wasAborted(), false);
+  assert.match(h.notifications.at(-1).message, /softReset.*no automatic reset/i);
+  h.setUsage(usage(204000));
+  await request(1000);
+  assert.equal(h.wasAborted(), false);
+  assert.match(h.notifications.at(-1).message, /warning threshold/);
+  h.setUsage(usage(239360));
+  await request(1000);
+  assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /HARD STOP/);
 });
 
 test("byte estimate uses token units and checkpoint never projects unattested context", async (t) => {
