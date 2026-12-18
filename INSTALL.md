@@ -86,7 +86,7 @@ Tutte lette dal codice; valori numerici = interi positivi (`^[1-9]\d*$`), altrim
 | `CTX_GUARD_MAX_TOOL_LINES` | `150` | Righe massime per output di tool prima del troncamento (output completo salvato in spill). |
 | `CTX_GUARD_MAX_TOOL_BYTES` | `16384` | Byte massimi per output di tool. |
 | `CTX_GUARD_PROFILE` | `auto` | `auto`, `openai` (cap 272000) o `claude` (cap 200000). |
-| `CTX_GUARD_RESET_TOKENS`, `CTX_GUARD_WARN_TOKENS`, `CTX_GUARD_STOP_TOKENS` | 68% / 75% / 88% del limite effettivo | Soglie in token; devono essere strettamente crescenti e sotto il limite effettivo. |
+| `CTX_GUARD_RESET_TOKENS`, `CTX_GUARD_WARN_TOKENS`, `CTX_GUARD_STOP_TOKENS` | 50% / 75% / 88% del limite effettivo | Soglie in token; devono essere strettamente crescenti e sotto il limite effettivo. |
 
 Esempio: repo read-only, stato fuori dal repo.
 

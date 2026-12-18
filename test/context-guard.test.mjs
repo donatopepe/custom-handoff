@@ -231,7 +231,7 @@ test("invalid threshold env values report errors and use profile defaults", asyn
     const h = harness(usage(1), cwd, { CTX_GUARD_PROFILE: "openai", model: { provider: "openai", id: "gpt-4o", contextWindow: 272000 }, ...environment });
     await h.commands.get("context-guard").handler([], h.ctx);
     assert.match(h.notifications[0].message, /configuration error/);
-    assert.match(h.notifications.at(-1).message, /softReset 184[.,]960, warn 204[.,]000, hardStop 239[.,]360/);
+    assert.match(h.notifications.at(-1).message, /softReset 136[.,]000, warn 204[.,]000, hardStop 239[.,]360/);
     h.restoreEnvironment();
   }
 });
@@ -244,12 +244,12 @@ test("runtime limits use actual model windows, profile caps, and fallback", asyn
   await usageWindow.commands.get("context-guard").handler([], usageWindow.ctx);
   assert.match(usageWindow.notifications.at(-1).message, /detectedContextWindow 128[.,]000, priceCliffCap 272[.,]000, effectiveLimit 128000 \(model-metadata\+usage-window\)/);
   const cases = [
-    [{ provider: "openai", id: "gpt-4o", contextWindow: 128000 }, 112640, /profile openai/, /detectedContextWindow 128[.,]000, priceCliffCap 272[.,]000, effectiveLimit 128000 \(model-metadata\)/, /softReset 87[.,]040, warn 96[.,]000, hardStop 112[.,]640/],
-    [{ provider: "anthropic", id: "claude-3", contextWindow: 1000000 }, 176000, /profile claude/, /detectedContextWindow 1[.,]000[.,]000, priceCliffCap 200[.,]000, effectiveLimit 200000 \(model-metadata\+cliff-cap\)/, /softReset 136[.,]000, warn 150[.,]000, hardStop 176[.,]000/],
-    [{ provider: "openai", id: "gpt-4o", contextWindow: 1000000 }, 239360, /profile openai/, /detectedContextWindow 1[.,]000[.,]000, priceCliffCap 272[.,]000, effectiveLimit 272000 \(model-metadata\+cliff-cap\)/, /softReset 184[.,]960, warn 204[.,]000, hardStop 239[.,]360/],
-    [{ provider: "unknown", id: "mystery", contextWindow: 1000000 }, 880000, /profile claude/, /profileSource fallback, detectedContextWindow 1[.,]000[.,]000, priceCliffCap none, effectiveLimit 1000000 \(model-metadata\)/, /softReset 680[.,]000, warn 750[.,]000, hardStop 880[.,]000/],
-    [{ provider: "unknown", id: "mystery", contextWindow: 128000 }, 112640, /profile claude/, /detectedContextWindow 128[.,]000, priceCliffCap none, effectiveLimit 128000 \(model-metadata\)/, /softReset 87[.,]040, warn 96[.,]000, hardStop 112[.,]640/],
-    [{ provider: "openai", id: "gpt-4o" }, 176000, /profile openai/, /detectedContextWindow not exposed, priceCliffCap 272[.,]000, effectiveLimit 200000 \(fallback\)/, /softReset 136[.,]000, warn 150[.,]000, hardStop 176[.,]000/],
+    [{ provider: "openai", id: "gpt-4o", contextWindow: 128000 }, 112640, /profile openai/, /detectedContextWindow 128[.,]000, priceCliffCap 272[.,]000, effectiveLimit 128000 \(model-metadata\)/, /softReset 64[.,]000, warn 96[.,]000, hardStop 112[.,]640/],
+    [{ provider: "anthropic", id: "claude-3", contextWindow: 1000000 }, 176000, /profile claude/, /detectedContextWindow 1[.,]000[.,]000, priceCliffCap 200[.,]000, effectiveLimit 200000 \(model-metadata\+cliff-cap\)/, /softReset 100[.,]000, warn 150[.,]000, hardStop 176[.,]000/],
+    [{ provider: "openai", id: "gpt-4o", contextWindow: 1000000 }, 239360, /profile openai/, /detectedContextWindow 1[.,]000[.,]000, priceCliffCap 272[.,]000, effectiveLimit 272000 \(model-metadata\+cliff-cap\)/, /softReset 136[.,]000, warn 204[.,]000, hardStop 239[.,]360/],
+    [{ provider: "unknown", id: "mystery", contextWindow: 1000000 }, 880000, /profile claude/, /profileSource fallback, detectedContextWindow 1[.,]000[.,]000, priceCliffCap none, effectiveLimit 1000000 \(model-metadata\)/, /softReset 500[.,]000, warn 750[.,]000, hardStop 880[.,]000/],
+    [{ provider: "unknown", id: "mystery", contextWindow: 128000 }, 112640, /profile claude/, /detectedContextWindow 128[.,]000, priceCliffCap none, effectiveLimit 128000 \(model-metadata\)/, /softReset 64[.,]000, warn 96[.,]000, hardStop 112[.,]640/],
+    [{ provider: "openai", id: "gpt-4o" }, 176000, /profile openai/, /detectedContextWindow not exposed, priceCliffCap 272[.,]000, effectiveLimit 200000 \(fallback\)/, /softReset 100[.,]000, warn 150[.,]000, hardStop 176[.,]000/],
   ];
   for (const [model, stop, profile, limits, thresholds] of cases) {
     const h = harness(usage(stop, model.contextWindow ?? 0), cwd, {
@@ -587,7 +587,7 @@ test("/context-guard cap overrides limit, recalculates thresholds, auto restores
   let msg = h.notifications.at(-1).message;
   assert.match(msg, /capOverride 100000/);
   assert.match(msg, /effectiveLimit 100000 /);
-  assert.match(msg, /softReset 68[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
+  assert.match(msg, /softReset 50[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
   await cmd("cap auto", h.ctx);
   msg = h.notifications.at(-1).message;
   assert.match(msg, /capOverride auto/);
@@ -613,7 +613,7 @@ test("cap auto clears a prior hard stop and restores automatic thresholds", asyn
   const command = h.commands.get("context-guard").handler;
   const event = { messages: [{ role: "system", content: "small request" }] };
   await command("cap 100000", h.ctx);
-  assert.match(h.notifications.at(-1).message, /softReset 68[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
+  assert.match(h.notifications.at(-1).message, /softReset 50[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
   await h.handlers.get("context_with_system")(event, h.ctx);
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), true);
@@ -621,7 +621,7 @@ test("cap auto clears a prior hard stop and restores automatic thresholds", asyn
   h.resetAbort(); // The harness models a fresh request, not cancellation of the previous one.
   await command("cap auto", h.ctx);
   assert.match(h.notifications.at(-1).message, /capOverride auto/);
-  assert.match(h.notifications.at(-1).message, /softReset 184[.,]960, warn 204[.,]000, hardStop 239[.,]360/);
+  assert.match(h.notifications.at(-1).message, /softReset 136[.,]000, warn 204[.,]000, hardStop 239[.,]360/);
   await h.handlers.get("context_with_system")(event, h.ctx);
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), false);

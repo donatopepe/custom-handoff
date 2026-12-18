@@ -62,7 +62,7 @@ function validThresholds(thresholds, effectiveLimit) {
 
 function thresholdsFor(effectiveLimit, capReduced = false) {
   const automatic = {
-    softReset: Math.floor(effectiveLimit * 0.68),
+    softReset: Math.floor(effectiveLimit * 0.5),
     warn: Math.floor(effectiveLimit * 0.75),
     hardStop: Math.floor(effectiveLimit * 0.88),
   };
