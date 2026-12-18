@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { ensureSessionStateDirectory, installSessionTools } from "./context-session-tools.mjs";
@@ -217,6 +217,10 @@ function balanced(messages) {
   return pending.size === 0;
 }
 
+function messageHash(message) {
+  return createHash("sha256").update(JSON.stringify([message.role, message.timestamp, message.content, message.toolCallId, message.summary])).digest("hex");
+}
+
 function estimate(messages) {
   if (!Array.isArray(messages) || messages[0]?.role !== "system") return null;
   try {
@@ -256,10 +260,11 @@ async function atomicCheckpoint(ctx, session, state) {
 
 export default function contextGuard(pi) {
   const tools = installSessionTools(pi);
-  let snapshot = null;
   let lastEstimate = null;
   let lastReason = "no request observed";
   let lastProjected = false;
+  let lastRemoved = 0;
+  let fifoBaseline = null;
   let manualCompaction = false;
   let warned = false;
   let counts = { hooks: 0, projections: 0, checkpoints: 0, aborts: 0 };
@@ -268,15 +273,17 @@ export default function contextGuard(pi) {
 
   pi.on("session_start", () => {
     warned = false;
-    snapshot = null;
     lastEstimate = null;
     lastReason = "no request observed";
     lastProjected = false;
+    lastRemoved = 0;
+    fifoBaseline = null;
     manualCompaction = false;
     counts = { hooks: 0, projections: 0, checkpoints: 0, aborts: 0 };
   });
 
-  pi.on("model_select", () => { warned = false; });
+  pi.on("model_select", () => { warned = false; fifoBaseline = null; });
+  pi.on("session_tree", () => { fifoBaseline = null; });
   pi.on("turn_start", (_event, ctx) => {
     if (!tools.isEnabled(ctx)) return;
     const status = limits(ctx, capOf(ctx));
@@ -287,33 +294,103 @@ export default function contextGuard(pi) {
   });
 
   pi.on("context_with_system", async (event, ctx) => {
-    if (!tools.isEnabled(ctx)) return;
+    if (manualCompaction || !tools.isEnabled(ctx)) return;
     counts.hooks++;
     const status = limits(ctx, capOf(ctx));
     const messages = event.messages;
-    let candidate = messages;
-    let reason = "no verified checkpoint";
-    const session = tools.session(ctx);
-    if (snapshot && snapshot.id === session.id) reason = "checkpoint does not attest semantic coverage";
-    const projected = estimate(candidate);
     const original = estimate(messages);
     const canonical = status.usage?.tokens;
     const knownCanonical = Number.isSafeInteger(canonical) && canonical >= 0 ? canonical : null;
-    // Do not change context under the reset threshold unless explicitly checkpointed.
-    if (candidate !== messages && (original === null || projected === null || original < status.thresholds[0] || projected >= original)) {
-      candidate = messages;
-      reason = original === null || projected === null ? "UNKNOWN: cannot estimate complete messages" : "projection not needed or not smaller";
+    lastEstimate = original;
+    lastProjected = false;
+    lastRemoved = 0;
+    lastReason = original === null ? "cannot estimate complete messages" : "FIFO not needed";
+    if (!status.valid || original === null) return;
+    const branch = ctx.sessionManager.getBranch();
+    const compactIndex = branch.findLastIndex((entry) => entry.type === "compaction");
+    const marker = branch.slice(compactIndex + 1).findLast((entry) => entry.type === "custom" && entry.customType === "context-guard-fifo")?.data;
+    if (!marker) fifoBaseline = null;
+    let boundary = -1;
+    if (marker) {
+      let occurrence = 0;
+      for (let i = 0; i < messages.length; i++) {
+        if (messages[i]?.role !== "system" && messageHash(messages[i]) === marker.hash && ++occurrence === marker.occurrence) { boundary = i; break; }
+      }
+      if (boundary < 0) {
+        lastEstimate = null;
+        lastReason = "FIFO boundary unavailable; use /compact or /new";
+        return;
+      }
     }
-    lastEstimate = candidate === messages ? original : projected;
-    lastReason = reason;
-    lastProjected = candidate !== messages;
-    if (!status.valid || lastEstimate === null || (candidate === messages && knownCanonical === null)) {
-      lastReason = `UNKNOWN: ${reason}; complete request usage cannot be verified`;
+    if (boundary < 0 && Math.max(original, knownCanonical ?? 0) < status.thresholds[0]) return;
+    if (!balanced(messages)) { lastReason = "FIFO skipped: unbalanced tool calls"; return; }
+
+    // Keep every system patch in place, the latest user request, and the final
+    // message. Tool calls and their results are removed only as complete groups.
+    const groups = [];
+    let group = [];
+    const pending = new Set();
+    let lastUser = -1;
+    let lastMessage = -1;
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      if (message.role === "system") continue;
+      group.push(i);
+      lastMessage = i;
+      if (message.role === "user") lastUser = i;
+      if (message.role === "assistant" && Array.isArray(message.content)) {
+        for (const part of message.content) if (part?.type === "toolCall") pending.add(part.id);
+      } else if (message.role === "toolResult") pending.delete(message.toolCallId);
+      if (pending.size === 0) { groups.push(group); group = []; }
     }
-    if (candidate !== messages) {
-      counts.projections++;
-      return { messages: candidate };
+
+    let bytes = Buffer.byteLength(JSON.stringify(messages), "utf8") + messages.length * 64;
+    const removed = new Set();
+    const removeGroup = (indices) => {
+      for (const i of indices) {
+        removed.add(i);
+        bytes -= Buffer.byteLength(JSON.stringify(messages[i]), "utf8") + 65;
+      }
+    };
+    let nextBoundary = boundary;
+    for (const indices of groups) {
+      if (indices[0] > boundary) break;
+      if (indices.at(-1) > boundary || indices.includes(lastUser) || indices.includes(lastMessage)) {
+        lastEstimate = null;
+        lastReason = "FIFO boundary splits a required group; use /compact or /new";
+        return;
+      }
+      removeGroup(indices);
     }
+    const remaining = Math.ceil(bytes / 4);
+    const factor = Math.max(1, (boundary < 0 ? knownCanonical : fifoBaseline) / (boundary < 0 ? original : remaining) || 1);
+    for (const indices of groups) {
+      if (indices.at(-1) <= boundary) continue;
+      if (Math.ceil(bytes / 4 * factor) < status.thresholds[0]) break;
+      if (indices.includes(lastUser) || indices.includes(lastMessage)) break;
+      removeGroup(indices);
+      nextBoundary = indices.at(-1);
+    }
+    if (!removed.size) { lastReason = "FIFO: no older complete messages can be removed"; return; }
+    const candidate = messages.filter((_message, i) => !removed.has(i));
+    if (nextBoundary > boundary) {
+      const hash = messageHash(messages[nextBoundary]);
+      const occurrence = messages.slice(0, nextBoundary + 1).filter((message) => message.role !== "system" && messageHash(message) === hash).length;
+      try { pi.appendEntry("context-guard-fifo", { hash, occurrence }); }
+      catch {
+        lastEstimate = null;
+        lastReason = "FIFO boundary could not be saved";
+        return;
+      }
+    }
+    const projected = estimate(candidate);
+    lastEstimate = projected === null ? null : Math.ceil(projected * factor);
+    lastProjected = true;
+    lastRemoved = removed.size;
+    lastReason = `FIFO excluded ${lastRemoved} old messages from this request; session history unchanged`;
+    counts.projections++;
+    if (nextBoundary > boundary) notify(ctx, `Context guard ${lastReason}. Older instructions may be forgotten.`, "warning");
+    return { messages: candidate };
   });
 
   pi.on("before_provider_request", (_event, ctx) => {
@@ -330,7 +407,7 @@ export default function contextGuard(pi) {
     } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
       notify(ctx, "Context guard: warning threshold reached.", "warning");
     } else if (projected >= status.thresholds[0] || !lastProjected && canonical !== null && canonical >= status.thresholds[0]) {
-      notify(ctx, "Context guard softReset: no automatic reset; use /compact or /new before the hard stop.", "warning");
+      notify(ctx, "Context guard: FIFO cannot reduce the request below softReset; use /compact or /new before the hard stop.", "warning");
     }
   });
 
@@ -340,7 +417,15 @@ export default function contextGuard(pi) {
     notify(ctx, `Context guard: automatic ${event.reason} compaction cancelled; /compact remains available.`, "warning");
     return { cancel: true };
   });
-  pi.on("session_compact", () => { manualCompaction = false; });
+  pi.on("turn_end", (event, ctx) => {
+    if (!lastProjected || !tools.isEnabled(ctx) || event.message?.role !== "assistant") return;
+    const message = event.message;
+    if (message.stopReason === "error" || message.stopReason === "aborted") return;
+    const usage = message.usage;
+    const tokens = usage?.totalTokens || (usage?.input ?? 0) + (usage?.output ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
+    if (Number.isSafeInteger(tokens) && tokens > 0) fifoBaseline = tokens;
+  });
+  pi.on("session_compact", () => { manualCompaction = false; fifoBaseline = null; });
   pi.on("session_compact_failed", () => { manualCompaction = false; });
 
   pi.registerCommand("checkpoint", {
@@ -355,7 +440,6 @@ export default function contextGuard(pi) {
       const session = tools.session(ctx);
       try {
         await atomicCheckpoint(ctx, session, state);
-        snapshot = { id: session.id, task: state.sections[0], text: state.text };
         tools.resetReads(ctx);
         counts.checkpoints++;
         notify(ctx, `Checkpoint saved: ${session.statePath}; read cache cleared.`);
@@ -384,7 +468,7 @@ export default function contextGuard(pi) {
       const window = status.window === null ? "not exposed" : formatTokens(status.window);
       const cap = status.cap === null ? "none" : formatTokens(status.cap);
       const unavailable = status.state === "unavailable" ? `usage or thresholds unavailable; ${status.valid ? "context usage cannot be assessed" : "valid thresholds cannot fit; requests are aborted safely"}.` : "";
-      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead divided by 4, approximate tokens, not a tokenizer or guaranteed provider bound; canonical usage may omit next payload additions; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
+      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. FIFO excluded ${lastRemoved} messages on last request; projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead divided by 4, approximate tokens, not a tokenizer or guaranteed provider bound; canonical usage may omit next payload additions; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
     },
   });
 }

@@ -63,6 +63,7 @@ function harness(contextUsage, cwd, environment = {}) {
   const handlers = new Map();
   const notifications = [];
   const commands = new Map();
+  const entries = [];
   let aborted = false;
   setTestEnvironment(environment);
   const pi = {
@@ -71,6 +72,7 @@ function harness(contextUsage, cwd, environment = {}) {
       handlers.set(name, previous ? async (...args) => (await previous(...args), handler(...args)) : handler);
     },
     registerCommand(name, command) { commands.set(name, command); },
+    appendEntry(customType, data) { entries.push({ type: "custom", customType, data }); },
   };
   contextGuard(pi);
   const model = {
@@ -82,7 +84,7 @@ function harness(contextUsage, cwd, environment = {}) {
     cwd,
     model,
     signal: undefined,
-    sessionManager: { getSessionId: () => "test-session", getBranch: () => [] },
+    sessionManager: { getSessionId: () => "test-session", getBranch: () => entries },
     getContextUsage: () => contextUsage,
     abort: () => { aborted = true; },
     ui: { notify: (message, type) => notifications.push({ message, type }) },
@@ -92,6 +94,7 @@ function harness(contextUsage, cwd, environment = {}) {
     notifications,
     commands,
     ctx,
+    entries,
     setUsage: (next) => { contextUsage = next; },
     wasAborted: () => aborted,
     resetAbort: () => { aborted = false; },
@@ -367,7 +370,7 @@ test("parallel sessions isolate checkpoint paths, read caches, logs and locks", 
   for (const h of instances) await h.commands.get("context-guard").handler([], h.ctx);
   const paths = instances.map((h) => {
     const message = h.notifications.at(-1).message;
-    const match = message.match(/ID ([^;]+); state ([^;]+); lock ([^;]+); logs ([^ ]+)\. Projected/);
+    const match = message.match(/ID ([^;]+); state ([^;]+); lock ([^;]+); logs ([^ ]+)\. FIFO excluded/);
     assert.ok(match, message);
     return match.slice(1);
   });
@@ -400,26 +403,22 @@ test("state directory override writes checkpoint and lock only under its private
   assert.match(stateFiles[0], /^[a-f0-9]{20}-[a-f0-9-]+\.md$/);
 });
 
-test("simulated restart does not project an earlier checkpoint and fails safe", async () => {
+test("FIFO boundary survives restart and does not restore old context", async (t) => {
   const cwd = await tempDir(join(tmpdir(), "context-guard-restart-"));
-  const task = "Restart task";
-  const branch = () => [{ type: "message", message: { role: "user", content: task } }];
-  const previous = harness(usage(1), cwd);
-  previous.ctx.sessionManager.getBranch = branch;
-  await previous.commands.get("checkpoint").handler(checkpointText(task), previous.ctx);
-  assert.match(previous.notifications.at(-1).message, /Checkpoint saved/);
-
-  const restarted = harness(usage(240000), cwd);
-  restarted.ctx.sessionManager.getBranch = branch;
-  assert.equal(restarted.ctx.sessionManager.getSessionId(), previous.ctx.sessionManager.getSessionId());
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const previous = harness(usage(240000), cwd);
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: "Restart task" }];
+  const result = await previous.handlers.get("context_with_system")({ messages }, previous.ctx);
+  assert.deepEqual(result.messages, [messages[0], messages[2]]);
+  assert.equal(previous.entries.length, 1);
+  const restarted = harness(usage(100), cwd);
+  restarted.entries.push(...previous.entries);
   await restarted.handlers.get("session_start")({ reason: "resume" }, restarted.ctx);
-  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: task }];
-  const original = structuredClone(messages);
-  assert.equal(await restarted.handlers.get("context_with_system")({ messages }, restarted.ctx), undefined);
-  assert.deepEqual(messages, original);
+  const afterRestart = await restarted.handlers.get("context_with_system")({ messages }, restarted.ctx);
+  assert.deepEqual(afterRestart.messages, result.messages);
+  assert.equal(restarted.entries.length, 1);
   await restarted.handlers.get("before_provider_request")({}, restarted.ctx);
-  assert.equal(restarted.wasAborted(), true);
-  assert.match(restarted.notifications.at(-1).message, /abort BEST-EFFORT before transport/);
+  assert.equal(restarted.wasAborted(), false);
 });
 
 test("coding aliases use one million window and 200k cliff cap", async () => {
@@ -433,23 +432,47 @@ test("coding aliases use one million window and 200k cliff cap", async () => {
   }
 });
 
-test("checkpoint projection preserves exact task and tool pairs with high canonical usage", async () => {
+test("FIFO keeps sliding forward as the conversation grows and never splits tool pairs", async (t) => {
+  const cwd = await tempDir(join(tmpdir(), "context-guard-slide-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const h = harness(usage(1), cwd);
+  const text = (role, label, size = 300000) => ({ role, content: `${label}${"x".repeat(size)}`, timestamp: label.length });
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }], timestamp: 1 };
+  const result = { role: "toolResult", toolCallId: "c1", content: [{ type: "text", text: "r".repeat(300000) }], timestamp: 2 };
+  const system = { role: "system", content: "system", timestamp: 0 };
+  const first = [system, text("user", "u1"), call, result, text("assistant", "a1"), text("user", "u2"), text("assistant", "a2"), text("user", "u3", 10)];
+  const one = await h.handlers.get("context_with_system")({ messages: first }, h.ctx);
+  assert.equal(one.messages[0], system);
+  assert.ok(!one.messages.includes(call) && !one.messages.includes(result), "tool pair is removed together");
+  assert.equal(one.messages.at(-1), first.at(-1));
+  assert.ok(h.entries.length >= 1);
+  const second = [...first, text("assistant", "a3"), text("user", "u4", 10)];
+  const two = await h.handlers.get("context_with_system")({ messages: second }, h.ctx);
+  assert.equal(two.messages[0], system);
+  assert.ok(!two.messages.includes(first[1]), "already removed messages stay removed");
+  assert.equal(two.messages.at(-1), second.at(-1));
+  assert.ok(two.messages.length <= one.messages.length + 1 || !two.messages.includes(first[5]), "oldest remaining messages leave first");
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+});
+
+test("FIFO preserves current task and tool pairs without requiring a checkpoint", async (t) => {
   const cwd = await tempDir(join(tmpdir(), "context-guard-projection-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
   const h = harness(usage(240000), cwd);
   const task = "Implement the exact task";
-  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }, ...h.entries];
   const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a" } }] }, { role: "toolResult", toolCallId: "call-1", content: [{ type: "text", text: "result" }] }];
-  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined, "missing state cannot reset");
   await h.commands.get("checkpoint").handler(checkpointText("wrong task"), h.ctx);
   assert.match(h.notifications.at(-1).message, /task anchor cannot be verified/);
   await h.commands.get("checkpoint").handler(checkpointText(task).replace("Keep data", ""), h.ctx);
   assert.match(h.notifications.at(-1).message, /nonempty sections/);
+  const result = await h.handlers.get("context_with_system")({ messages }, h.ctx);
+  assert.deepEqual(result.messages, [messages[0], ...messages.slice(2)]);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
   await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
   assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
-  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
-  await h.handlers.get("before_provider_request")({}, h.ctx);
-  assert.equal(h.wasAborted(), true);
-  assert.match(h.notifications.at(-1).message, /semantic coverage/);
 });
 
 test("checkpoint cache clear is counted as invalidated in /context-guard", async () => {
@@ -492,45 +515,23 @@ test("unknown canonical usage after /compact does not block a small request", as
   assert.equal(h.wasAborted(), false);
 });
 
-test("softReset warns without aborting, regardless of checkpoint; hardStop still aborts", async (t) => {
+test("FIFO removes oldest groups and hard stop protects an oversized current request", async (t) => {
   const cwd = await tempDir(join(tmpdir(), "context-guard-soft-reset-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const h = harness(usage(1), cwd);
-  const task = "Exact task";
-  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
-  const messages = (size) => [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(size) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] }, { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "result" }] }];
-  const request = async (size) => {
-    assert.equal(await h.handlers.get("context_with_system")({ messages: messages(size) }, h.ctx), undefined);
-    await h.handlers.get("before_provider_request")({}, h.ctx);
-  };
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(740000) }, { role: "user", content: "Exact task" }, { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] }, { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "result" }] }];
+  const result = await h.handlers.get("context_with_system")({ messages }, h.ctx);
+  assert.deepEqual(result.messages, [messages[0], ...messages.slice(2)]);
+  assert.match(h.notifications.at(-1).message, /FIFO excluded 1 old messages/);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
 
-  await request(740000); // Estimated usage above softReset and below warn.
-  assert.equal(h.wasAborted(), false);
-  assert.match(h.notifications.at(-1).message, /softReset.*no automatic reset/i);
-  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
-  assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
-  await request(740000);
-  assert.equal(h.wasAborted(), false);
-  await request(816000); // Above warn, below hardStop.
-  assert.equal(h.wasAborted(), false);
-  assert.match(h.notifications.at(-1).message, /warning threshold/);
-  await request(958000); // Above hardStop.
-  assert.equal(h.wasAborted(), true);
-  assert.match(h.notifications.at(-1).message, /HARD STOP/);
-
-  h.resetAbort();
-  h.setUsage(usage(185000));
-  await request(1000); // Canonical usage, rather than projected size, crosses softReset.
-  assert.equal(h.wasAborted(), false);
-  assert.match(h.notifications.at(-1).message, /softReset.*no automatic reset/i);
-  h.setUsage(usage(204000));
-  await request(1000);
-  assert.equal(h.wasAborted(), false);
-  assert.match(h.notifications.at(-1).message, /warning threshold/);
-  h.setUsage(usage(239360));
-  await request(1000);
-  assert.equal(h.wasAborted(), true);
-  assert.match(h.notifications.at(-1).message, /HARD STOP/);
+  const big = harness(usage(1), cwd);
+  const oversized = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(958000) }];
+  assert.equal(await big.handlers.get("context_with_system")({ messages: oversized }, big.ctx), undefined);
+  await big.handlers.get("before_provider_request")({}, big.ctx);
+  assert.equal(big.wasAborted(), true);
+  assert.match(big.notifications.at(-1).message, /HARD STOP/);
 });
 
 test("byte estimate uses token units and checkpoint never projects unattested context", async (t) => {
@@ -549,7 +550,7 @@ test("byte estimate uses token units and checkpoint never projects unattested co
   assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
   assert.deepEqual(messages, original);
   await h.commands.get("context-guard").handler("", h.ctx);
-  assert.match(h.notifications.at(-1).message, /checkpoint does not attest semantic coverage/);
+  assert.match(h.notifications.at(-1).message, /FIFO not needed/);
   assert.match(h.notifications.at(-1).message, /Hooks\/projections\/checkpoints\/aborts 2\/0\/1\/0/);
   assert.match(h.notifications.at(-1).message, /"invalidated":0/);
   h.setUsage(usage(28835, 32768));
@@ -648,7 +649,7 @@ test("external state isolates checkpoint and spill from a Git cwd", async (t) =>
   assert.equal(await readFile(spill, "utf8"), text);
   await h.commands.get("context-guard").handler("", h.ctx);
   const report = h.notifications.at(-1).message;
-  const paths = /; state ([^;]+); lock ([^;]+); logs (.+?)\. Projected/.exec(report);
+  const paths = /; state ([^;]+); lock ([^;]+); logs (.+?)\. FIFO excluded/.exec(report);
   assert.ok(paths, report);
   for (const path of [...paths.slice(1), spill]) {
     const rel = relative(base, path);
