@@ -58,7 +58,10 @@ function harness(contextUsage, cwd, environment = {}) {
   let aborted = false;
   setTestEnvironment(environment);
   const pi = {
-    on(name, handler) { handlers.set(name, handler); },
+    on(name, handler) {
+      const previous = handlers.get(name);
+      handlers.set(name, previous ? async (...args) => (await previous(...args), handler(...args)) : handler);
+    },
     registerCommand(name, command) { commands.set(name, command); },
   };
   contextGuard(pi);
@@ -71,6 +74,7 @@ function harness(contextUsage, cwd, environment = {}) {
     cwd,
     model,
     signal: undefined,
+    sessionManager: { getSessionId: () => "test-session", getBranch: () => [] },
     getContextUsage: () => contextUsage,
     abort: () => { aborted = true; },
     ui: { notify: (message, type) => notifications.push({ message, type }) },
@@ -135,6 +139,7 @@ test("profile hooks enforce exact openai and claude boundaries", async () => {
       await h.commands.get("context-guard").handler([], h.ctx);
       assert.match(h.notifications.at(-1).message, new RegExp(`state ${expected}`));
       await h.handlers.get("turn_start")({}, h.ctx);
+      await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "test" }] }, h.ctx);
       await h.handlers.get("before_provider_request")({}, h.ctx);
       assert.equal(h.wasAborted(), abortExpected, `${model.provider} ${tokens}`);
     }
@@ -262,7 +267,7 @@ test("tiny limits and unknown usage fail closed without malformed thresholds", a
   assert.ok(h.notifications.some((n) => n.type === "error" && /cannot fit positive ordered/.test(n.message)));
   await h.handlers.get("before_provider_request")({ payload: {} }, h.ctx);
   assert.equal(h.wasAborted(), true);
-  assert.ok(h.notifications.some((n) => n.type === "error" && /aborting request safely/.test(n.message)));
+  assert.ok(h.notifications.some((n) => n.type === "error" && /abort BEST-EFFORT before transport/.test(n.message)));
 });
 
 test("session_start resets session warning state", async () => {
@@ -272,7 +277,7 @@ test("session_start resets session warning state", async () => {
   await h.handlers.get("turn_start")({}, h.ctx);
   await h.handlers.get("session_start")({}, h.ctx);
   await h.handlers.get("turn_start")({}, h.ctx);
-  assert.equal(h.notifications.filter((n) => n.type === "warning").length, 2);
+  assert.equal(h.notifications.filter((n) => n.type === "warning" && /Context guard warning:/.test(n.message)).length, 2);
 });
 
 test("guard aborts before provider transport and preserves AGENT_STATE.md", async () => {
@@ -283,8 +288,7 @@ test("guard aborts before provider transport and preserves AGENT_STATE.md", asyn
   await h.handlers.get("before_provider_request")({ payload: {} }, h.ctx);
   const content = await readFile(state, "utf8");
   assert.equal(h.wasAborted(), true);
-  assert.match(content, /^# Existing handoff/m);
-  assert.match(content, /guard reached: manual handoff required/);
+  assert.equal(content, "# Existing handoff\nkeep this\n");
 });
 
 test("guard fails closed when handoff file is unavailable", async () => {
@@ -292,7 +296,7 @@ test("guard fails closed when handoff file is unavailable", async () => {
   const h = harness(usage(240000), cwd);
   await h.handlers.get("before_provider_request")({ payload: {} }, h.ctx);
   assert.equal(h.wasAborted(), true);
-  assert.match(h.notifications.at(-1).message, /could not record AGENT_STATE.md/);
+  assert.match(h.notifications.at(-1).message, /HARD STOP.*abort BEST-EFFORT before transport/);
 });
 
 test("automatic threshold and overflow compaction cancel below guard, unknown usage, and overflow", async () => {
@@ -339,5 +343,114 @@ test("session replacement resets warning and guard state", async () => {
   await h.handlers.get("turn_start")({}, h.ctx);
   await h.handlers.get("session_start")({ reason: "resume" }, h.ctx);
   await h.handlers.get("turn_start")({}, h.ctx);
-  assert.equal(h.notifications.filter((n) => n.type === "warning").length, 2);
+  assert.equal(h.notifications.filter((n) => n.type === "warning" && /Context guard warning:/.test(n.message)).length, 2);
+});
+
+const checkpointText = (task) => `# Checkpoint\n## Task\n${task}\n## Vincoli\nKeep data\n## Stato\nIn progress\n## Verifica\nTests pending\n## Prossimo step\nRun tests\n`;
+
+test("parallel sessions isolate checkpoint paths, read caches, logs and locks", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-isolation-"));
+  const file = join(cwd, "source.txt");
+  await writeFile(file, "source\n");
+  const instances = [harness(usage(1), cwd), harness(usage(1), cwd)];
+  const task = "isolated task";
+  for (const h of instances) h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  await Promise.all(instances.map((h) => h.commands.get("checkpoint").handler(checkpointText(task), h.ctx)));
+  for (const h of instances) await h.commands.get("context-guard").handler([], h.ctx);
+  const paths = instances.map((h) => {
+    const message = h.notifications.at(-1).message;
+    const match = message.match(/ID ([^;]+); state ([^;]+); lock ([^;]+); logs (\.pi\/logs\/[^ ]+)\. Projected/);
+    assert.ok(match, message);
+    return match.slice(1);
+  });
+  for (let i = 0; i < 4; i++) assert.notEqual(paths[0][i], paths[1][i]);
+  for (const path of paths) assert.equal(await readFile(join(cwd, path[1]), "utf8"), checkpointText(task));
+  const event = { toolName: "read", toolCallId: "read-1", input: { path: file }, content: [{ type: "text", text: "source\n" }], isError: false };
+  assert.equal(await instances[0].handlers.get("tool_result")(event, instances[0].ctx), undefined);
+  assert.equal(await instances[1].handlers.get("tool_result")(event, instances[1].ctx), undefined);
+});
+
+test("simulated restart does not project an earlier checkpoint and fails safe", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-restart-"));
+  const task = "Restart task";
+  const branch = () => [{ type: "message", message: { role: "user", content: task } }];
+  const previous = harness(usage(1), cwd);
+  previous.ctx.sessionManager.getBranch = branch;
+  await previous.commands.get("checkpoint").handler(checkpointText(task), previous.ctx);
+  assert.match(previous.notifications.at(-1).message, /Checkpoint saved/);
+
+  const restarted = harness(usage(240000), cwd);
+  restarted.ctx.sessionManager.getBranch = branch;
+  assert.equal(restarted.ctx.sessionManager.getSessionId(), previous.ctx.sessionManager.getSessionId());
+  await restarted.handlers.get("session_start")({ reason: "resume" }, restarted.ctx);
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: task }];
+  const original = structuredClone(messages);
+  assert.equal(await restarted.handlers.get("context_with_system")({ messages }, restarted.ctx), undefined);
+  assert.deepEqual(messages, original);
+  await restarted.handlers.get("before_provider_request")({}, restarted.ctx);
+  assert.equal(restarted.wasAborted(), true);
+  assert.match(restarted.notifications.at(-1).message, /abort BEST-EFFORT before transport/);
+});
+
+test("coding aliases use one million window and 200k cliff cap", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-alias-"));
+  for (const id of ["coding-200k", "coding-fallback-200k"]) {
+    const h = harness(usage(176000, 1000000), cwd, { model: { provider: "Omniroute-MacMini", id, contextWindow: 1000000 } });
+    await h.commands.get("context-guard").handler([], h.ctx);
+    assert.match(h.notifications.at(-1).message, /priceCliffCap 200[.,]000, effectiveLimit 200000/);
+    await h.handlers.get("before_provider_request")({}, h.ctx);
+    assert.equal(h.wasAborted(), true);
+  }
+});
+
+test("checkpoint projection preserves exact task and tool pairs with high canonical usage", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-projection-"));
+  const h = harness(usage(240000), cwd);
+  const task = "Implement the exact task";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a" } }] }, { role: "toolResult", toolCallId: "call-1", content: [{ type: "text", text: "result" }] }];
+  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined, "missing state cannot reset");
+  await h.commands.get("checkpoint").handler(checkpointText("wrong task"), h.ctx);
+  assert.match(h.notifications.at(-1).message, /task anchor cannot be verified/);
+  await h.commands.get("checkpoint").handler(checkpointText(task).replace("Keep data", ""), h.ctx);
+  assert.match(h.notifications.at(-1).message, /nonempty sections/);
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
+  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /semantic coverage/);
+});
+
+test("image and media requests remain UNKNOWN and fail closed", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-media-"));
+  for (const type of ["image", "audio", "video"]) {
+    const h = harness(usage(1), cwd);
+    await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "system" }, { role: "user", content: [{ type, data: "abc" }] }] }, h.ctx);
+    await h.handlers.get("before_provider_request")({}, h.ctx);
+    assert.equal(h.wasAborted(), true, type);
+    assert.match(h.notifications.at(-1).message, /UNKNOWN/);
+  }
+});
+
+test("softReset projects verified checkpoint on estimated request, not canonical usage", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-soft-reset-"));
+  const h = harness(usage(1), cwd);
+  const task = "Exact task";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  const messages = (size) => [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(size) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] }, { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "result" }] }];
+  const above = messages(185000);
+  assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /softReset.*verified checkpoint projection unavailable/);
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  const below = messages(1000);
+  assert.equal(await h.handlers.get("context_with_system")({ messages: below }, h.ctx), undefined);
+  h.resetAbort();
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+  assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
 });

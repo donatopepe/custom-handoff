@@ -1,51 +1,10 @@
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
-import { access } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { ensureSessionStateDirectory, installSessionTools } from "./context-session-tools.mjs";
 
-const STATE_FILE = "AGENT_STATE.md";
 const FALLBACK_LIMIT = 200000;
 const PROFILES = Object.freeze({ openai: 272000, claude: 200000 });
-
-function statePath(cwd) {
-  return join(cwd, STATE_FILE);
-}
-
-async function stateExists(path) {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function appendHandoff(cwd, text) {
-  const path = statePath(cwd);
-  if (!(await stateExists(path))) return false;
-  const marker = `<!-- context-guard:${text} -->`;
-  const lock = `${path}.context-guard.lock`;
-  const deadline = Date.now() + 2000;
-  let acquired = false;
-  try {
-    while (true) {
-      try {
-        await mkdir(lock);
-        acquired = true;
-        break;
-      } catch (error) {
-        if (error?.code !== "EEXIST" || Date.now() >= deadline) return false;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
-    const current = await readFile(path, "utf8");
-    if (!current.includes(marker)) await appendFile(path, `\n${marker}\n`, { encoding: "utf8" });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    if (acquired) await rm(lock, { recursive: true, force: true }).catch(() => undefined);
-  }
-}
 
 function positiveSafeInteger(value) {
   return typeof value === "string" && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value))
@@ -69,7 +28,7 @@ function identifyModel(ctx) {
     name: rawModel?.name,
   };
   const matches = (pattern) => pattern.test(text);
-  if (matches(/(?:claude|anthropic)/i)) {
+  if (matches(/(?:claude|anthropic)/i) || /^(?:coding-200k|coding-fallback-200k)$/i.test(rawModel?.id ?? "")) {
     return { ...details, profile: "claude", recognized: true };
   }
   if (matches(/(?:openai|gpt|codex)/i)
@@ -205,121 +164,204 @@ function modelLabel(settings) {
     : "unknown";
 }
 
-export default function contextGuard(pi) {
-  let warned = false;
-  let guardNotified = false;
-  let manualCompactionInProgress = false;
-  let configurationNoticeKey = null;
 
-  function notify(ctx, level, message) {
-    ctx.ui.notify(message, level);
-  }
+const HEADINGS = ["Task", "Vincoli", "Stato", "Verifica", "Prossimo step"];
 
-  function notifyConfiguration(ctx, status) {
-    const key = `${status.model.provider}|${status.model.id}|${status.origin}|${status.errors.join("|")}|${status.fallback}`;
-    if (key === configurationNoticeKey) return;
-    configurationNoticeKey = key;
-    if (status.errors.length > 0) {
-      notify(ctx, "error", `Context guard configuration error: ${status.errors.join("; ")}. Using automatic thresholds where valid.`);
-    }
-    if (status.fallback) {
-      notify(ctx, "warning", `Context guard: model context window not exposed; using ${FALLBACK_LIMIT} token fallback.`);
-    }
-  }
-  function currentStatus(ctx) {
-    const status = inspect(ctx);
-    notifyConfiguration(ctx, status);
-    return status;
-  }
+function limits(ctx) {
+  const status = inspect(ctx);
+  return { ...status, usage: ctx.getContextUsage?.(), label: modelLabel(status), window: status.contextWindow, cap: status.priceCliffCap, effective: status.effectiveLimit, thresholds: [status.softReset, status.warn, status.hardStop], valid: status.available };
+}
 
-  pi.on("session_start", async () => {
-    warned = false;
-    guardNotified = false;
-    manualCompactionInProgress = false;
-    configurationNoticeKey = null;
-  });
+function parseState(text) {
+  if (typeof text !== "string" || Buffer.byteLength(text) > 16384) return null;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  if (lines.length >= 50 || lines[0] !== "# Checkpoint") return null;
+  const headings = lines.map((line, index) => line.startsWith("## ") ? { index, name: line.slice(3) } : null).filter(Boolean);
+  if (headings.length !== HEADINGS.length || headings.some((h, i) => h.name !== HEADINGS[i])) return null;
+  if (lines.slice(1, headings[0].index).some((line) => line.trim())) return null;
+  const sections = headings.map((h, i) => lines.slice(h.index + 1, headings[i + 1]?.index ?? lines.length).join("\n").trim());
+  return sections.every(Boolean) ? { sections, text: `${lines.join("\n")}\n` } : null;
+}
 
-  pi.on("model_select", async (_event, ctx) => {
-    warned = false;
-    guardNotified = false;
-    configurationNoticeKey = null;
-    if (ctx) currentStatus(ctx);
-  });
+function userText(message) {
+  if (message?.role !== "user") return null;
+  if (typeof message.content === "string") return message.content;
+  if (!Array.isArray(message.content) || message.content.some((p) => p?.type !== "text" || typeof p.text !== "string")) return null;
+  return message.content.map((p) => p.text).join("\n");
+}
 
-  pi.on("before_provider_request", async (_event, ctx) => {
-    // Pi's manual-compaction event signal is separate from ctx.signal on its
-    // summary provider request. Exempt that request for the compaction lifetime.
-    if (manualCompactionInProgress) return;
-    const status = currentStatus(ctx);
-    if (!status.available) {
-      notify(ctx, "error", "Context guard cannot fit valid thresholds under effectiveLimit; aborting request safely.");
-      ctx.abort();
-      return;
-    }
-    if (status.state !== "guard") return;
-    if (!guardNotified) {
-      guardNotified = true;
-      notify(ctx, "error", `Context guard stop: estimated context is at/above ${formatTokens(status.hardStop)} tokens (profile ${status.profile}, effectiveLimit ${formatTokens(status.effectiveLimit)}). Aborting this run before provider transport; write/update AGENT_STATE.md and start a fresh session manually.`);
-    }
-    if (!(await appendHandoff(ctx.cwd, "guard reached: manual handoff required before continuing"))) {
-      notify(ctx, "error", "Context guard could not record AGENT_STATE.md; request still aborted.");
-    }
-    // Best-effort public abort immediately before transport; not an exact tokenizer guarantee.
-    ctx.abort();
-  });
-
-  pi.on("turn_start", async (_event, ctx) => {
-    const status = currentStatus(ctx);
-    if (status.state === "warning" && !warned) {
-      warned = true;
-      notify(ctx, "warning", `Context guard warning: estimated context ${formatTokens(status.tokens)} tokens; hand off before ${formatTokens(status.hardStop)} (profile ${status.profile}, warn ${formatTokens(status.warn)}, effectiveLimit ${formatTokens(status.effectiveLimit)}).`);
-    }
-    if (status.state === "guard" && !guardNotified) {
-      guardNotified = true;
-      notify(ctx, "error", `Context guard stop: estimated context is at/above ${formatTokens(status.hardStop)} tokens. The pre-transport public abort gate will stop this run; write/update AGENT_STATE.md and start a fresh session manually.`);
-      if (!(await appendHandoff(ctx.cwd, "guard reached: manual handoff required before continuing"))) {
-        notify(ctx, "error", "Context guard could not record AGENT_STATE.md; request will still be aborted.");
+function balanced(messages) {
+  const pending = new Set();
+  for (const message of messages) {
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content) if (part?.type === "toolCall") {
+        if (typeof part.id !== "string" || pending.has(part.id)) return false;
+        pending.add(part.id);
       }
     }
+    if (message?.role === "toolResult" && (typeof message.toolCallId !== "string" || !pending.delete(message.toolCallId))) return false;
+  }
+  return pending.size === 0;
+}
+
+function estimate(messages) {
+  if (!Array.isArray(messages) || messages[0]?.role !== "system") return null;
+  try {
+    // Serialized UTF-8 bytes plus per-message overhead is a conservative heuristic,
+    // not a tokenizer or a bound on provider-added prompt/tool/image overhead.
+    const json = JSON.stringify(messages);
+    if (!json || /"type"\s*:\s*"(?:image|audio|video)"/i.test(json)) return null;
+    const value = Buffer.byteLength(json, "utf8") + messages.length * 64;
+    return Number.isSafeInteger(value) ? value : null;
+  } catch { return null; }
+}
+
+async function atomicCheckpoint(ctx, session, state) {
+  const directory = await ensureSessionStateDirectory(ctx.cwd);
+  const target = join(directory, `${session.id}.md`);
+  const lock = join(directory, `${session.id}.lock`);
+  const temp = join(directory, `${session.id}.${randomUUID()}.tmp`);
+  let lockHandle;
+  let file;
+  try {
+    lockHandle = await open(lock, "wx", 0o600);
+    file = await open(temp, "wx", 0o600);
+    await file.writeFile(state.text, "utf8");
+    await file.sync();
+    await file.close();
+    file = undefined;
+    await rename(temp, target);
+  } finally {
+    await file?.close().catch(() => undefined);
+    await rm(temp, { force: true }).catch(() => undefined);
+    if (lockHandle) {
+      await lockHandle.close().catch(() => undefined);
+      await rm(lock, { force: true }).catch(() => undefined);
+    }
+  }
+}
+
+export default function contextGuard(pi) {
+  const tools = installSessionTools(pi);
+  let snapshot = null;
+  let lastEstimate = null;
+  let lastReason = "no request observed";
+  let lastProjected = false;
+  let manualCompaction = false;
+  let warned = false;
+  let counts = { hooks: 0, projections: 0, checkpoints: 0, aborts: 0 };
+  const notify = (ctx, message, level = "info") => ctx.ui?.notify?.(message, level);
+
+  pi.on("session_start", () => {
+    warned = false;
+    snapshot = null;
+    lastEstimate = null;
+    lastReason = "no request observed";
+    lastProjected = false;
+    manualCompaction = false;
+    counts = { hooks: 0, projections: 0, checkpoints: 0, aborts: 0 };
   });
 
-  pi.on("session_before_compact", async (event, ctx) => {
-    currentStatus(ctx);
-    if (event.reason === "manual") {
-      manualCompactionInProgress = true;
-      return;
+  pi.on("model_select", () => { warned = false; });
+  pi.on("turn_start", (_event, ctx) => {
+    const status = limits(ctx);
+    if (status.state === "warning" && !warned) {
+      warned = true;
+      notify(ctx, `Context guard warning: warn ${formatTokens(status.warn)}.`, "warning");
     }
+  });
+
+  pi.on("context_with_system", async (event, ctx) => {
+    counts.hooks++;
+    const status = limits(ctx);
+    const messages = event.messages;
+    let candidate = messages;
+    let reason = "no verified checkpoint";
+    const session = tools.session(ctx);
+    if (snapshot && snapshot.id === session.id) reason = "checkpoint does not attest semantic coverage";
+    const projected = estimate(candidate);
+    const original = estimate(messages);
+    const canonical = status.usage?.tokens;
+    const knownCanonical = Number.isSafeInteger(canonical) && canonical >= 0 ? canonical : null;
+    // Do not change context under the reset threshold unless explicitly checkpointed.
+    if (candidate !== messages && (original === null || projected === null || original < status.thresholds[0] || projected >= original)) {
+      candidate = messages;
+      reason = original === null || projected === null ? "UNKNOWN: cannot estimate complete messages" : "projection not needed or not smaller";
+    }
+    lastEstimate = candidate === messages ? original : projected;
+    lastReason = reason;
+    lastProjected = candidate !== messages;
+    if (!status.valid || lastEstimate === null || (candidate === messages && knownCanonical === null)) {
+      lastReason = `UNKNOWN: ${reason}; complete request usage cannot be verified`;
+    }
+    if (candidate !== messages) {
+      counts.projections++;
+      return { messages: candidate };
+    }
+  });
+
+  pi.on("before_provider_request", (_event, ctx) => {
+    if (manualCompaction) return;
+    const status = limits(ctx);
+    const canonical = Number.isSafeInteger(status.usage?.tokens) && status.usage.tokens >= 0 ? status.usage.tokens : null;
+    const projected = lastEstimate;
+    const unknown = !status.valid || projected === null || (!lastProjected && canonical === null);
+    const hard = projected !== null && projected >= status.thresholds[2] || !lastProjected && canonical !== null && canonical >= status.thresholds[2];
+    const resetBlocked = status.valid && !lastProjected && projected !== null && projected >= status.thresholds[0];
+    if (resetBlocked && !unknown && !hard) {
+      counts.aborts++;
+      notify(ctx, `Context guard softReset: ${lastReason}; verified checkpoint projection unavailable; abort BEST-EFFORT before transport.`, "error");
+      ctx.abort?.();
+    } else if (unknown || hard) {
+      counts.aborts++;
+      notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; abort BEST-EFFORT before transport.`, "error");
+      ctx.abort?.();
+    } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
+      notify(ctx, "Context guard: warning threshold reached.", "warning");
+    }
+  });
+
+  pi.on("session_before_compact", (event, ctx) => {
+    if (event.reason === "manual") { manualCompaction = true; return; }
     if (process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1") return;
-    notify(ctx, "warning", `Context guard: automatic ${event.reason} compaction cancelled. This policy blocks threshold/overflow compaction at every usage level, including unknown usage; use explicit /compact or a fresh session.`);
-    if (!(await appendHandoff(ctx.cwd, `automatic compaction cancelled (${event.reason})`))) {
-      notify(ctx, "error", "Context guard could not record AGENT_STATE.md; automatic compaction was still cancelled.");
-    }
+    notify(ctx, `Context guard: automatic ${event.reason} compaction cancelled; /compact remains available.`, "warning");
     return { cancel: true };
   });
+  pi.on("session_compact", () => { manualCompaction = false; });
+  pi.on("session_compact_failed", () => { manualCompaction = false; });
 
-  pi.on("session_compact", () => {
-    manualCompactionInProgress = false;
-  });
-
-  pi.on("session_compact_failed", () => {
-    manualCompactionInProgress = false;
+  pi.registerCommand("checkpoint", {
+    description: "Write explicit structured session checkpoint",
+    handler: async (args, ctx) => {
+      const state = parseState(args);
+      if (!state) return notify(ctx, `UNKNOWN: provide <50 lines, beginning # Checkpoint, with nonempty sections ${HEADINGS.join(", ")}; Task must exactly match a user message.`, "error");
+      let branch;
+      try { branch = ctx.sessionManager.getBranch(); } catch { /* unavailable */ }
+      const matching = Array.isArray(branch) && branch.some((entry) => entry?.type === "message" && userText(entry.message) === state.sections[0]);
+      if (!matching) return notify(ctx, "UNKNOWN: task anchor cannot be verified; checkpoint not written.", "error");
+      const session = tools.session(ctx);
+      try {
+        await atomicCheckpoint(ctx, session, state);
+        snapshot = { id: session.id, task: state.sections[0], text: state.text };
+        tools.resetReads(ctx);
+        counts.checkpoints++;
+        notify(ctx, `Checkpoint saved: ${session.statePath}; read cache cleared.`);
+      } catch (error) { notify(ctx, `UNKNOWN: checkpoint not written: ${error.message}`, "error"); }
+    },
   });
 
   pi.registerCommand("context-guard", {
-    description: "Show estimated context limits and handoff status",
+    description: "Show session context guard status",
     handler: async (_args, ctx) => {
-      const status = currentStatus(ctx);
-      const automaticPolicy = process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1"
-        ? "automatic threshold/overflow compaction allowed by PI_CONTEXT_GUARD_ALLOW_COMPACTION=1"
-        : "automatic threshold/overflow compaction cancelled; manual /compact remains allowed";
-      const window = status.contextWindow === null ? "not exposed" : status.contextWindow.toLocaleString();
-      const cap = status.priceCliffCap === null ? "none" : status.priceCliffCap.toLocaleString();
-      const thresholds = `softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource});`;
-      const details = `provider ${status.model.provider ?? "unknown"}, model ${modelLabel(status)}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effectiveLimit} (${status.origin}); ${thresholds} softReset is reporting only; no automatic reset is implemented.`;
-      const message = status.state === "unavailable"
-        ? `Context guard: state unavailable; usage or thresholds unavailable; ${status.available ? "context usage cannot be assessed." : "valid thresholds cannot fit; requests are aborted safely."} ${details} ${automaticPolicy}.`
-        : `Context guard: ${formatTokens(status.tokens)} estimated tokens, state ${status.state}; profile ${status.profile}; ${details} ${automaticPolicy}.`;
-      notify(ctx, status.state === "guard" ? "error" : status.state === "warning" ? "warning" : "info", message);
+      const status = limits(ctx);
+      const report = tools.report(ctx);
+      const canonical = status.usage?.tokens ?? "UNKNOWN";
+      if (status.errors.length) notify(ctx, `Context guard configuration error: ${status.errors.join("; ")}.`, "error");
+      const window = status.window === null ? "not exposed" : formatTokens(status.window);
+      const cap = status.cap === null ? "none" : formatTokens(status.cap);
+      const unavailable = status.state === "unavailable" ? `usage or thresholds unavailable; ${status.valid ? "context usage cannot be assessed" : "valid thresholds cannot fit; requests are aborted safely"}.` : "";
+      notify(ctx, `Context guard: state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead, not a tokenizer or guaranteed provider bound; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
     },
   });
 }
