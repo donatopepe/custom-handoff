@@ -1,8 +1,8 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, isAbsolute, sep } from "node:path";
 import { classifyUsage, getEffectiveLimits } from "../.pi/extensions/context-guard-policy.mjs";
 import contextGuard from "../.pi/extensions/context-guard.mjs";
 
@@ -543,4 +543,59 @@ test("/context-guard cap overrides limit, recalculates thresholds, auto restores
   await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "s" }] }, h.ctx);
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), true);
+});
+
+
+test("cap auto clears a prior hard stop and restores automatic thresholds", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-cap-recovery-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const h = harness(usage(90000), cwd);
+  const command = h.commands.get("context-guard").handler;
+  const event = { messages: [{ role: "system", content: "small request" }] };
+  await command("cap 100000", h.ctx);
+  assert.match(h.notifications.at(-1).message, /softReset 68[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
+  await h.handlers.get("context_with_system")(event, h.ctx);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /HARD STOP/);
+  h.resetAbort(); // The harness models a fresh request, not cancellation of the previous one.
+  await command("cap auto", h.ctx);
+  assert.match(h.notifications.at(-1).message, /capOverride auto/);
+  assert.match(h.notifications.at(-1).message, /softReset 184[.,]960, warn 204[.,]000, hardStop 239[.,]360/);
+  await h.handlers.get("context_with_system")(event, h.ctx);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+});
+
+test("external state isolates checkpoint and spill from SILASILTI cwd", async (t) => {
+  if (process.platform !== "win32") return t.skip("SILASILTI is a Windows-specific target");
+  const cwd = "D:\\repos\\SILASILTI";
+  const base = await mkdtemp(join(tmpdir(), "context-guard-silasilti-"));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const exclude = join(cwd, ".git", "info", "exclude");
+  const originalExclude = await readFile(exclude);
+  for (const name of ["state", "logs"]) await assert.rejects(lstat(join(cwd, ".pi", name)), { code: "ENOENT" });
+  const h = harness(usage(1), cwd, { CTX_GUARD_STATE_DIR: base });
+  const task = "Isolated target checkpoint";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  await h.handlers.get("session_start")({}, h.ctx);
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
+  const text = "isolated output\n".repeat(200);
+  const patch = await h.handlers.get("tool_result")({ toolName: "bash", toolCallId: "spill", input: { command: "example" }, content: [{ type: "text", text }], isError: false }, h.ctx);
+  const spill = patch?.details?.contextSessionTools?.outputCap?.spill;
+  assert.ok(spill);
+  assert.equal(await readFile(spill, "utf8"), text);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  const report = h.notifications.at(-1).message;
+  const paths = /; state ([^;]+); lock ([^;]+); logs (.+?)\. Projected/.exec(report);
+  assert.ok(paths, report);
+  for (const path of [...paths.slice(1), spill]) {
+    const rel = relative(base, path);
+    assert.ok(rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel), path);
+  }
+  assert.equal(await readFile(paths[1], "utf8"), checkpointText(task));
+  await assert.rejects(lstat(paths[2]), { code: "ENOENT" });
+  assert.deepEqual(await readFile(exclude), originalExclude);
+  for (const name of ["state", "logs"]) await assert.rejects(lstat(join(cwd, ".pi", name)), { code: "ENOENT" });
 });
