@@ -218,7 +218,7 @@ function estimate(messages) {
 }
 
 async function atomicCheckpoint(ctx, session, state) {
-  const directory = await ensureSessionStateDirectory(ctx.cwd);
+  const directory = await ensureSessionStateDirectory(ctx.cwd, session.stateDirectoryOverride ? session.stateBase : undefined);
   const target = join(directory, `${session.id}.md`);
   const lock = join(directory, `${session.id}.lock`);
   const temp = join(directory, `${session.id}.${randomUUID()}.tmp`);

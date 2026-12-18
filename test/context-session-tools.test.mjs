@@ -2,14 +2,14 @@ import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { chmod, lstat, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { installSessionTools } from "../.pi/extensions/context-session-tools.mjs";
 
 const execFile = promisify(execFileCallback);
-const ENV_NAMES = ["CTX_GUARD_MAX_TOOL_LINES", "CTX_GUARD_MAX_TOOL_BYTES"];
+const ENV_NAMES = ["CTX_GUARD_MAX_TOOL_LINES", "CTX_GUARD_MAX_TOOL_BYTES", "CTX_GUARD_STATE_DIR"];
 const savedEnvironment = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
 const temporaryDirectories = new Set();
 
@@ -33,6 +33,11 @@ function setLimits({ lines, bytes } = {}) {
   else process.env.CTX_GUARD_MAX_TOOL_LINES = String(lines);
   if (bytes === undefined) delete process.env.CTX_GUARD_MAX_TOOL_BYTES;
   else process.env.CTX_GUARD_MAX_TOOL_BYTES = String(bytes);
+}
+
+function setStateDirectory(value) {
+  if (value === undefined) delete process.env.CTX_GUARD_STATE_DIR;
+  else process.env.CTX_GUARD_STATE_DIR = value;
 }
 
 function harness(cwd, sessionId = "same-session-id") {
@@ -117,6 +122,34 @@ test("same filesystem session ID in two Pi instances yields isolated session pat
   await first.result(readEvent(file));
   const secondPatch = await second.result(readEvent(file));
   assert.equal(secondPatch, undefined, "the second runtime must not inherit the first runtime's read cache");
+});
+
+test("state directory override writes spills only to the private base and leaves Git excludes untouched", async () => {
+  setLimits({ lines: 6, bytes: 900 });
+  const parent = await temporaryDirectory();
+  const cwd = join(parent, "project");
+  const base = join(parent, "external-state");
+  await mkdir(cwd);
+  await execFile("git", ["init", "--quiet", cwd]);
+  const exclude = join(cwd, ".git", "info", "exclude");
+  const originalExclude = "# keep this unchanged\n";
+  await writeFile(exclude, originalExclude, "utf8");
+  setStateDirectory(base);
+  const instance = harness(cwd);
+  const text = "override spill\n".repeat(100);
+  const patch = await instance.result(toolEvent({ content: [{ type: "text", text }] }));
+
+  assert.ok(patch);
+  const report = instance.tools.report(instance.ctx);
+  const session = instance.tools.session(instance.ctx);
+  const spill = patch.details.contextSessionTools.outputCap.spill;
+  assert.equal(await readFile(spill, "utf8"), text);
+  assert.equal(await readFile(exclude, "utf8"), originalExclude);
+  await assert.rejects(lstat(join(cwd, ".pi")), { code: "ENOENT" });
+  assert.match(report.gitProtection, /state dir override/);
+  assert.equal(report.statePath, join(base, "state", "sessions", `${session.id}.md`));
+  assert.equal(report.lockPath, join(base, "state", "sessions", `${session.id}.lock`));
+  assert.equal(report.logDir, `${join(base, "logs", session.id)}${sep}`);
 });
 
 test("oversized text spills losslessly with private unique files and bounded head/tail result", async () => {

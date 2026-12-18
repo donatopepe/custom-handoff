@@ -1,6 +1,6 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { classifyUsage, getEffectiveLimits } from "../.pi/extensions/context-guard-policy.mjs";
@@ -28,6 +28,7 @@ const environmentNames = [
   "CTX_GUARD_RESET_TOKENS",
   "CTX_GUARD_WARN_TOKENS",
   "CTX_GUARD_STOP_TOKENS",
+  "CTX_GUARD_STATE_DIR",
   "PI_CONTEXT_GUARD_ALLOW_COMPACTION",
 ];
 let testEnvironment;
@@ -359,7 +360,7 @@ test("parallel sessions isolate checkpoint paths, read caches, logs and locks", 
   for (const h of instances) await h.commands.get("context-guard").handler([], h.ctx);
   const paths = instances.map((h) => {
     const message = h.notifications.at(-1).message;
-    const match = message.match(/ID ([^;]+); state ([^;]+); lock ([^;]+); logs (\.pi\/logs\/[^ ]+)\. Projected/);
+    const match = message.match(/ID ([^;]+); state ([^;]+); lock ([^;]+); logs ([^ ]+)\. Projected/);
     assert.ok(match, message);
     return match.slice(1);
   });
@@ -368,6 +369,28 @@ test("parallel sessions isolate checkpoint paths, read caches, logs and locks", 
   const event = { toolName: "read", toolCallId: "read-1", input: { path: file }, content: [{ type: "text", text: "source\n" }], isError: false };
   assert.equal(await instances[0].handlers.get("tool_result")(event, instances[0].ctx), undefined);
   assert.equal(await instances[1].handlers.get("tool_result")(event, instances[1].ctx), undefined);
+});
+
+test("state directory override writes checkpoint and lock only under its private base", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "context-guard-state-"));
+  const cwd = join(parent, "project");
+  const base = join(parent, "external-state");
+  await mkdir(cwd);
+  const h = harness(usage(1), cwd, { CTX_GUARD_STATE_DIR: base });
+  const task = "override checkpoint";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.ok(h.notifications.at(-1).message.includes(`Checkpoint saved: ${join(base, "state", "sessions")}`));
+  const report = h.commands.get("context-guard");
+  await report.handler([], h.ctx);
+  assert.ok(h.notifications.at(-1).message.includes(`state ${join(base, "state", "sessions")}`));
+  assert.match(h.notifications.at(-1).message, /protection state dir override/);
+  await assert.rejects(readdir(join(cwd, ".pi")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(cwd, ".pi")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(cwd, ".pi", "state", "sessions")), { code: "ENOENT" });
+  const stateFiles = await readdir(join(base, "state", "sessions"));
+  assert.equal(stateFiles.length, 1);
+  assert.match(stateFiles[0], /^[a-f0-9]{20}-[a-f0-9-]+\.md$/);
 });
 
 test("simulated restart does not project an earlier checkpoint and fails safe", async () => {

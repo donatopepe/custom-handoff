@@ -3,7 +3,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, open, readFile, realpath, rm, stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 const execFile = promisify(execFileCallback);
 const DEFAULT_MAX_LINES = 150;
@@ -64,15 +64,47 @@ function sessionMetadata(ctx, existing) {
   return existing?.metadata ?? `unavailable:${makeNonce()}`;
 }
 
-function createSession(ctx, metadata) {
+function stateDirectorySetting(value) {
+  if (value === undefined) return { configured: false, path: undefined, error: null };
+  if (typeof value !== "string" || value.trim() === "" || value.includes("\0")) {
+    return { configured: true, path: null, error: "CTX_GUARD_STATE_DIR must be a non-empty absolute path" };
+  }
+  if (!isAbsolute(value)) return { configured: true, path: null, error: "CTX_GUARD_STATE_DIR must be an absolute path" };
+  if (value.split(/[\\/]+/).includes("..")) return { configured: true, path: null, error: "CTX_GUARD_STATE_DIR must not contain traversal components" };
+  const path = resolve(value);
+  if (path === parse(path).root) return { configured: true, path: null, error: "CTX_GUARD_STATE_DIR must not be a filesystem root" };
+  return { configured: true, path, error: null };
+}
+
+function setSessionPaths(session) {
+  if (!session.stateDirectoryOverride) {
+    session.statePath = `.pi/state/sessions/${session.id}.md`;
+    session.lockPath = `.pi/state/sessions/${session.id}.lock`;
+    session.logDir = `.pi/logs/${session.id}/`;
+  } else if (session.stateBase) {
+    session.statePath = join(session.stateBase, "state", "sessions", `${session.id}.md`);
+    session.lockPath = join(session.stateBase, "state", "sessions", `${session.id}.lock`);
+    session.logDir = `${join(session.stateBase, "logs", session.id)}${sep}`;
+  } else {
+    session.statePath = "unavailable: invalid CTX_GUARD_STATE_DIR";
+    session.lockPath = "unavailable: invalid CTX_GUARD_STATE_DIR";
+    session.logDir = "unavailable: invalid CTX_GUARD_STATE_DIR";
+  }
+}
+
+function createSession(ctx, metadata, overrideSetting) {
   const cwd = typeof ctx?.cwd === "string" && ctx.cwd.length > 0 ? resolve(ctx.cwd) : process.cwd();
+  const override = stateDirectorySetting(overrideSetting);
   const digest = createHash("sha256").update(metadata, "utf8").digest("hex").slice(0, 20);
   const id = `${digest}-${makeNonce()}`;
   const session = {
     id,
-    statePath: `.pi/state/sessions/${id}.md`,
-    lockPath: `.pi/state/sessions/${id}.lock`,
-    logDir: `.pi/logs/${id}/`,
+    stateDirectoryOverride: override.configured,
+    stateDirectoryError: override.error,
+    stateBase: override.path,
+    statePath: undefined,
+    lockPath: undefined,
+    logDir: undefined,
     stats: {
       outputCap: {
         results: 0,
@@ -91,10 +123,13 @@ function createSession(ctx, metadata) {
       },
       warnings: 0,
       limitErrors: [],
-      gitProtection: "not checked",
+      gitProtection: override.configured
+        ? override.error ? `state dir override rejected (${override.error})` : "state dir override"
+        : "not checked",
     },
     cwd,
   };
+  setSessionPaths(session);
   Object.defineProperty(session, "_cache", {
     enumerable: false,
     value: { reads: new Map(), reportedLimitErrors: new Set(), reportedProtection: new Set() },
@@ -153,12 +188,53 @@ async function safeDirectory(root, components, { privateDirectory = false } = {}
   return current;
 }
 
-export async function ensureSessionStateDirectory(cwd) {
+async function ensurePrivateOverrideRoot(path) {
+  const absolute = stateDirectorySetting(path);
+  if (!absolute.configured || absolute.error) throw new Error(absolute.error ?? "CTX_GUARD_STATE_DIR is not configured");
+  const filesystemRoot = parse(absolute.path).root;
+  let current = filesystemRoot;
+  for (const component of absolute.path.slice(filesystemRoot.length).split(sep).filter(Boolean)) {
+    current = join(current, component);
+    try {
+      await mkdir(current, { mode: 0o700 });
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    const info = await lstat(current);
+    if (!info.isDirectory() || info.isSymbolicLink()) throw new Error(`unsafe state directory: ${current}`);
+    if (await realpath(current) !== current) throw new Error(`state directory escapes through a symlink: ${current}`);
+  }
+  await makePrivate(current, true);
+  return current;
+}
+
+export async function ensureSessionStateDirectory(cwd, stateDirectoryOverride) {
+  if (stateDirectoryOverride !== undefined) {
+    const root = await ensurePrivateOverrideRoot(stateDirectoryOverride);
+    return safeDirectory(root, ["state", "sessions"], { privateDirectory: true });
+  }
   const root = await realpath(cwd);
   return safeDirectory(root, [".pi", "state", "sessions"], { privateDirectory: true });
 }
 
-async function gitIgnoreStatus(cwd) {
+export async function ensureOverrideStorage(session) {
+  if (!session.stateDirectoryOverride) throw new Error("state directory override is not active");
+  if (session.stateDirectoryError) throw new Error(session.stateDirectoryError);
+  const root = await ensurePrivateOverrideRoot(session.stateBase);
+  const stateDirectory = await safeDirectory(root, ["state", "sessions"], { privateDirectory: true });
+  await safeDirectory(root, ["logs"], { privateDirectory: true });
+  const logDirectory = await safeDirectory(root, ["logs", session.id], { privateDirectory: true });
+  session.stateBase = root;
+  session.statePath = join(stateDirectory, `${session.id}.md`);
+  session.lockPath = join(stateDirectory, `${session.id}.lock`);
+  session.logDir = `${logDirectory}${sep}`;
+  return { stateDirectory, logDirectory };
+}
+
+async function gitIgnoreStatus(cwd, session) {
+  if (session?.stateDirectoryOverride) {
+    return { repository: false, safeToLog: true, status: "state dir override; project .git/info/exclude was not modified" };
+  }
   let root;
   try {
     root = await realpath(cwd);
@@ -401,12 +477,17 @@ function spillPayload(texts) {
 
 async function writeSpill(session, toolName, payload, name) {
   if (hasUnpairedSurrogate(payload.text)) throw new Error("output contains an unpaired UTF-16 surrogate; exact UTF-8 spill is not possible");
-  const root = await realpath(session.cwd);
-  const piDir = await safeDirectory(root, [".pi"]);
-  const logsRoot = await safeDirectory(root, [".pi", "logs"], { privateDirectory: true });
-  const logDir = await safeDirectory(root, [".pi", "logs", session.id], { privateDirectory: true });
-  if (piDir !== join(root, ".pi") || logsRoot !== join(root, ".pi", "logs") || logDir !== join(root, ".pi", "logs", session.id)) {
-    throw new Error("log directory does not resolve inside the project");
+  let logDir;
+  if (session.stateDirectoryOverride) {
+    ({ logDirectory: logDir } = await ensureOverrideStorage(session));
+  } else {
+    const root = await realpath(session.cwd);
+    const piDir = await safeDirectory(root, [".pi"]);
+    const logsRoot = await safeDirectory(root, [".pi", "logs"], { privateDirectory: true });
+    logDir = await safeDirectory(root, [".pi", "logs", session.id], { privateDirectory: true });
+    if (piDir !== join(root, ".pi") || logsRoot !== join(root, ".pi", "logs") || logDir !== join(root, ".pi", "logs", session.id)) {
+      throw new Error("log directory does not resolve inside the project");
+    }
   }
 
   const absolutePath = join(logDir, name);
@@ -603,7 +684,7 @@ async function handleToolResult(event, ctx, session) {
     return;
   }
 
-  const protection = await gitIgnoreStatus(session.cwd);
+  const protection = await gitIgnoreStatus(session.cwd, session);
   reportProtection(ctx, session, protection);
   if (!protection.safeToLog) {
     session.stats.outputCap.spillErrors++;
@@ -648,7 +729,7 @@ export function installSessionTools(pi) {
     const existing = instances.get(key);
     const metadata = sessionMetadata(ctx, existing);
     if (existing && existing.metadata === metadata && existing.cwd === cwd) return existing.session;
-    const created = createSession(ctx, metadata);
+    const created = createSession(ctx, metadata, process.env.CTX_GUARD_STATE_DIR);
     instances.set(key, { metadata, cwd, session: created });
     return created;
   }
@@ -695,7 +776,9 @@ export function installSessionTools(pi) {
 
   pi.on("session_start", async (_event, ctx) => {
     const current = rotate(ctx);
-    const protection = await gitIgnoreStatus(current.cwd);
+    const protection = current.stateDirectoryOverride
+      ? { repository: false, safeToLog: true, status: current.stateDirectoryError ? `state dir override rejected (${current.stateDirectoryError})` : "state dir override; project .git/info/exclude was not modified" }
+      : await gitIgnoreStatus(current.cwd);
     reportProtection(ctx, current, protection);
   });
 
