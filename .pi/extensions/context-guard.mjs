@@ -402,7 +402,7 @@ export default function contextGuard(pi) {
     const hard = projected !== null && projected >= status.thresholds[2] || !lastProjected && canonical !== null && canonical >= status.thresholds[2];
     if (unknown || hard) {
       counts.aborts++;
-      notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; abort BEST-EFFORT before transport.`, "error");
+      notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; request ~${projected ?? "UNKNOWN"} tokens (canonical ${canonical ?? "UNKNOWN"}), hardStop ${status.thresholds[2]}${hard ? "; system prompt, tools and the current turn alone exceed it: raise the cap with /context-guard cap auto" : ""}; abort BEST-EFFORT before transport.`, "error");
       ctx.abort?.();
     } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
       notify(ctx, "Context guard: warning threshold reached.", "warning");
