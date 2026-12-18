@@ -2,6 +2,10 @@
   "name": "pi-context-guard-local",
   "private": true,
   "type": "module",
+  "keywords": ["pi-package"],
+  "pi": {
+    "extensions": ["./.pi/extensions/context-guard.mjs"]
+  },
   "scripts": {
     "test": "node --test test/context-guard.test.mjs test/context-session-tools.test.mjs"
   }

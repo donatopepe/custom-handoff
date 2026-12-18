@@ -1,6 +1,6 @@
 # Installazione di Pi context guard
 
-Estensione locale per Pi Agent. Verificata su commit `4e7c151` (37 test `node --test` passati).
+Estensione locale per Pi Agent. Su Windows l'installazione isolata qui sotto mantiene stato e spill fuori dai repository.
 
 ## 1. Prerequisiti
 
@@ -18,29 +18,62 @@ File necessari (importati a catena da `context-guard.mjs`):
 
 `context-guard-policy.mjs` non viene caricato dall'estensione: è usato solo dai test.
 
-Installazione pulita:
+### Windows: installazione globale isolata
+
+Dalla root del repository, in PowerShell, copia i due moduli in una cartella dedicata e configura una directory privata fuori dai repository. Controlla prima eventuali registrazioni o copie precedenti: usa una sola istanza dell'estensione, altrimenti gli hook possono essere eseguiti più volte.
+
+```powershell
+$agent = Join-Path $HOME '.pi\agent'
+$ext = Join-Path $agent 'extensions\context-guard-isolated'
+$state = Join-Path $agent 'context-guard-private'
+New-Item -ItemType Directory -Force $ext, $state | Out-Null
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+& icacls.exe $state /inheritance:r /grant:r "*${sid}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F'
+if ($LASTEXITCODE -ne 0) { throw 'Impossibile impostare ACL private' }
+& icacls.exe $state
+Copy-Item .pi\extensions\context-guard.mjs, .pi\extensions\context-session-tools.mjs $ext
+```
+
+Verifica che l'ACL mostrata contenga solo l'utente corrente e `SYSTEM`. Se contiene altre voci esplicite, rimuovile con `icacls` prima di continuare. I file di spill possono contenere dati sensibili. Non applicare questi comandi a directory condivise o di progetto.
+
+Crea `<agent-dir>\extensions\context-guard-isolated\index.mjs` con questo contenuto. Imposta `CTX_GUARD_STATE_DIR` nel processo Pi, senza dipendere dalla shell di avvio:
+
+```js
+import { join } from "node:path";
+import { homedir } from "node:os";
+import contextGuard from "./context-guard.mjs";
+
+export default function (pi) {
+  process.env.CTX_GUARD_STATE_DIR = join(homedir(), ".pi", "agent", "context-guard-private");
+  return contextGuard(pi);
+}
+```
+
+Aggiungi `./extensions/context-guard-isolated/index.mjs` all'array `extensions` di `<agent-dir>\settings.json`, conservando le altre voci e rimuovendo eventuali registrazioni precedenti di context guard. Se usi un agent dir diverso da `$HOME\.pi\agent`, modifica anche il percorso nel wrapper. Non registrare contemporaneamente `index.mjs` e `context-guard.mjs`.
+
+```powershell
+node --check "$ext\index.mjs"
+node --check "$ext\context-guard.mjs"
+node --check "$ext\context-session-tools.mjs"
+```
+
+Riavvia Pi, esegui `/context-guard` e verifica che `state` e `logs` siano sotto `context-guard-private` e che `protection` riporti `state dir override`. Per aggiornare, copia nuovamente entrambi i moduli e riavvia Pi. Lo stato già creato non viene cancellato.
+
+### Da GitHub (qualsiasi PC)
 
 ```sh
-git clone https://github.com/donatopepe/custom-handoff.git
-cd custom-handoff
-git checkout 4e7c151
+pi install git:github.com/donatopepe/custom-handoff
+```
+
+`package.json` dichiara `pi.extensions`, quindi Pi carica `.pi/extensions/context-guard.mjs` dal clone. Senza `CTX_GUARD_STATE_DIR`, stato e log vanno nel progetto aperto e `.git/info/exclude` può essere aggiornato. Imposta la variabile (percorso assoluto) per tenerli fuori. Riavvia Pi e verifica con `/context-guard`.
+
+### Caricamento temporaneo
+
+```sh
 pi --extension ./.pi/extensions/context-guard.mjs
 ```
 
-Aggiornamento a un nuovo commit:
-
-```sh
-cd custom-handoff
-git fetch origin
-git checkout main && git pull --ff-only origin main
-# oppure: git checkout <hash>
-```
-
-Poi riavvia `pi` (o `/reload` se l'estensione è in una posizione auto-scoperta).
-
-Caricamento permanente: aggiungi il percorso assoluto di `context-guard.mjs` all'array `extensions` di `<agent-dir>/settings.json`. Per l'auto-discovery da `.pi/extensions/` Pi richiede che il progetto sia trusted; la doc di Pi cita solo `*.ts`/`*.js`, quindi per questo `.mjs` il metodo verificato è `-e` (come nel README) o `settings.json`.
-
-Successo atteso: il comando `/context-guard` esiste e risponde.
+Senza `CTX_GUARD_STATE_DIR`, stato e log vengono creati nel progetto e può essere aggiornato `.git/info/exclude`. Imposta la variabile prima di avviare Pi per evitarlo.
 
 ## 3. Variabili d'ambiente
 
@@ -119,7 +152,7 @@ Atteso: nessun output (può comparire un warning LF/CRLF su Windows, non è un e
 npm test
 # equivale a: node --test test/context-guard.test.mjs test/context-session-tools.test.mjs
 ```
-Atteso: `tests 42`, `pass 42`, `fail 0`.
+Atteso: tutti i test passano, `fail 0`.
 
 In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/context-guard`. Atteso: notifica `Context guard: enabled true; capOverride auto; state ok|warning|...` con `Automatic compaction disabled; manual /compact allowed; abort BEST-EFFORT.` Se imposti `CTX_GUARD_STATE_DIR`, `state` punta lì e `protection` dice `state dir override`.
 
@@ -132,4 +165,5 @@ In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/cont
 - **`400 context_length_exceeded` / `HTTP 502` da auto-compaction** su sessioni già oltre il cap: la summarization riceve l'intera sessione e fallisce. Non insistere: apri una sessione pulita (`/new`), usa `/checkpoint` prima di saturare, lascia disattivata la compaction automatica (default) o devia la summarization su un modello con finestra più grande.
 - **`No models available`**: stai usando una agent dir vuota (`PI_CODING_AGENT_DIR` o `--agent-dir` sbagliati). Usa quella configurata (`~/.pi/agent` con `models.json`/`auth.json`).
 - **`CTX_GUARD_STATE_DIR must be an absolute path`**: usa un percorso assoluto senza `..`.
+- **`Windows ACL is not private`**: verifica ACL e identità con `icacls` e `whoami`; aggiorna entrambi i moduli installati. Il confronto dei nomi Windows non distingue maiuscole e minuscole.
 - Repo non scrivibile senza `CTX_GUARD_STATE_DIR`: l'estensione non può creare `.pi/state`, `.pi/logs` né aggiornare `.git/info/exclude`; imposta la variabile.

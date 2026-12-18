@@ -2,7 +2,7 @@ import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -10,20 +10,18 @@ import { installSessionTools } from "../.pi/extensions/context-session-tools.mjs
 
 const execFile = promisify(execFileCallback);
 const ENV_NAMES = ["CTX_GUARD_MAX_TOOL_LINES", "CTX_GUARD_MAX_TOOL_BYTES", "CTX_GUARD_STATE_DIR"];
-const savedEnvironment = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
+// Tests must not inherit host configuration, e.g. the Pi wrapper's CTX_GUARD_STATE_DIR.
+for (const name of ENV_NAMES) delete process.env[name];
 const temporaryDirectories = new Set();
 
 afterEach(async () => {
-  for (const name of ENV_NAMES) {
-    if (savedEnvironment[name] === undefined) delete process.env[name];
-    else process.env[name] = savedEnvironment[name];
-  }
+  for (const name of ENV_NAMES) delete process.env[name];
   await Promise.all([...temporaryDirectories].map((path) => rm(path, { recursive: true, force: true })));
   temporaryDirectories.clear();
 });
 
 async function temporaryDirectory(prefix = "context-session-tools-") {
-  const path = await mkdtemp(join(tmpdir(), prefix));
+  const path = await realpath(await mkdtemp(join(tmpdir(), prefix)));
   temporaryDirectories.add(path);
   return path;
 }

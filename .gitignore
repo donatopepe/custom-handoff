@@ -8,3 +8,5 @@ node_modules/
 !npm-shrinkwrap.json
 !yarn.lock
 !pnpm-lock.yaml
+NUL
+AGENT_STATE.md

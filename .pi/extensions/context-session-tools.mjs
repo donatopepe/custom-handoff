@@ -163,7 +163,7 @@ async function makePrivate(path, directory) {
     const grant = directory ? `${principal}:(OI)(CI)F` : `${principal}:F`;
     await execFile("icacls", [path, "/inheritance:r", "/grant:r", grant], { timeout: 5000, maxBuffer: 8192 });
     const { stdout: acl } = await execFile("icacls", [path], { timeout: 5000, maxBuffer: 8192 });
-    if (!acl.includes(principal) || /(?:Everyone|Authenticated Users|BUILTIN\\\\Users|\\\\Users):\\([A-Z]+\\)/i.test(acl)) {
+    if (!acl.toLowerCase().includes(principal.toLowerCase()) || /(?:Everyone|Authenticated Users|BUILTIN\\\\Users|\\\\Users):\\([A-Z]+\\)/i.test(acl)) {
       throw new Error(`Windows ACL is not private: ${path}`);
     }
     return;

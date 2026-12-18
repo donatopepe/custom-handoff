@@ -1,10 +1,17 @@
 import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile as execFileCallback } from "node:child_process";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute, sep } from "node:path";
+import { promisify } from "node:util";
 import { classifyUsage, getEffectiveLimits } from "../.pi/extensions/context-guard-policy.mjs";
 import contextGuard from "../.pi/extensions/context-guard.mjs";
+
+// realpath: Windows may return 8.3 short temp paths, which the extension rejects as possible symlinks.
+async function tempDir(prefix) {
+  return realpath(await mkdtemp(prefix));
+}
 
 function usage(tokens, contextWindow = 272000) {
   return { tokens, contextWindow, percent: tokens === null ? null : tokens / contextWindow * 100 };
@@ -100,7 +107,7 @@ function harness(contextUsage, cwd, environment = {}) {
 }
 
 test("auto profile selects providers and unknown models fall back conservatively", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   for (const [model, expected] of [
     [{ provider: "Anthropic", id: "claude-3" }, "claude"],
     [{ provider: "openai", id: "gpt-4o" }, "openai"],
@@ -118,7 +125,7 @@ test("auto profile selects providers and unknown models fall back conservatively
 });
 
 test("profiles and strict low threshold overrides apply", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(3), cwd, { CTX_GUARD_PROFILE: "OPENAI", CTX_GUARD_RESET_TOKENS: "1", CTX_GUARD_WARN_TOKENS: "2", CTX_GUARD_STOP_TOKENS: "3", model: { provider: "openai", id: "gpt-4o" } });
   await h.commands.get("context-guard").handler([], h.ctx);
   assert.match(h.notifications.at(-1).message, /softReset 1, warn 2, hardStop 3 \(env-override\)/);
@@ -130,7 +137,7 @@ test("profiles and strict low threshold overrides apply", async () => {
 });
 
 test("profile hooks enforce exact openai and claude boundaries", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   for (const [model, boundaries] of [
     [{ provider: "openai", id: "gpt-4o", contextWindow: 272000 }, [[203999, "ok", false], [204000, "warning", false], [239359, "warning", false], [239360, "guard", true]]],
     [{ provider: "anthropic", id: "claude-3", contextWindow: 1000000 }, [[149999, "ok", false], [150000, "warning", false], [175999, "warning", false], [176000, "guard", true]]],
@@ -148,7 +155,7 @@ test("profile hooks enforce exact openai and claude boundaries", async () => {
 });
 
 test("model recognition boundaries, fallback, and model changes are reported", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   for (const [model, profile, label] of [
     [{ provider: "x", id: "claude3" }, "claude", "x/claude3"],
     [{ provider: "x", id: "GPT4" }, "openai", "x/GPT4"],
@@ -180,7 +187,7 @@ test("model recognition boundaries, fallback, and model changes are reported", a
 });
 
 test("invalid override reports error and uses profile defaults", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(150000), cwd, { CTX_GUARD_PROFILE: "bad", CTX_GUARD_WARN_TOKENS: "0", CTX_GUARD_STOP_TOKENS: "1", model: { provider: "openai", id: "gpt-4o" } });
   await h.commands.get("context-guard").handler([], h.ctx);
   assert.match(h.notifications[0].message, /configuration error/);
@@ -190,7 +197,7 @@ test("invalid override reports error and uses profile defaults", async () => {
 });
 
 test("explicit profile and auto source reporting are accurate", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const explicit = harness(usage(1, 1000000), cwd, { CTX_GUARD_PROFILE: "openai", model: { provider: "x", id: "mystery-model", contextWindow: 1000000 } });
   await explicit.commands.get("context-guard").handler([], explicit.ctx);
   assert.match(explicit.notifications.at(-1).message, /profile openai;/);
@@ -208,7 +215,7 @@ test("explicit profile and auto source reporting are accurate", async () => {
 });
 
 test("invalid threshold env values report errors and use profile defaults", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   for (const environment of [
     { CTX_GUARD_WARN_TOKENS: "0", CTX_GUARD_STOP_TOKENS: "3" },
     { CTX_GUARD_WARN_TOKENS: "2.5", CTX_GUARD_STOP_TOKENS: "3" },
@@ -227,7 +234,7 @@ test("invalid threshold env values report errors and use profile defaults", asyn
 });
 
 test("runtime limits use actual model windows, profile caps, and fallback", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const usageWindow = harness(usage(1, 128000), cwd, {
     model: { provider: "openai", id: "gpt-4o", contextWindow: 272000 },
   });
@@ -258,7 +265,7 @@ test("runtime limits use actual model windows, profile caps, and fallback", asyn
 });
 
 test("tiny limits and unknown usage fail closed without malformed thresholds", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(null, 3), cwd, { model: { provider: "openai", id: "gpt-4o", contextWindow: 3 } });
   await h.commands.get("context-guard").handler([], h.ctx);
   assert.match(h.notifications.at(-1).message, /usage or thresholds unavailable/);
@@ -272,7 +279,7 @@ test("tiny limits and unknown usage fail closed without malformed thresholds", a
 });
 
 test("session_start resets session warning state", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(160000), cwd, { model: { provider: "anthropic", id: "claude-3" } });
   await h.handlers.get("session_start")({}, h.ctx);
   await h.handlers.get("turn_start")({}, h.ctx);
@@ -282,7 +289,7 @@ test("session_start resets session warning state", async () => {
 });
 
 test("guard aborts before provider transport and preserves AGENT_STATE.md", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const state = join(cwd, "AGENT_STATE.md");
   await writeFile(state, "# Existing handoff\nkeep this\n", "utf8");
   const h = harness(usage(240000), cwd);
@@ -293,7 +300,7 @@ test("guard aborts before provider transport and preserves AGENT_STATE.md", asyn
 });
 
 test("guard fails closed when handoff file is unavailable", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(240000), cwd);
   await h.handlers.get("before_provider_request")({ payload: {} }, h.ctx);
   assert.equal(h.wasAborted(), true);
@@ -301,7 +308,7 @@ test("guard fails closed when handoff file is unavailable", async () => {
 });
 
 test("automatic threshold and overflow compaction cancel below guard, unknown usage, and overflow", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   for (const contextUsage of [usage(1000), usage(null), undefined]) {
     const h = harness(contextUsage, cwd);
     assert.deepEqual(await h.handlers.get("session_before_compact")({ reason: "threshold", signal: new AbortController().signal }, h.ctx), { cancel: true });
@@ -310,7 +317,7 @@ test("automatic threshold and overflow compaction cancel below guard, unknown us
 });
 
 test("automatic compaction opt-out allows threshold and overflow", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(1000), cwd, { PI_CONTEXT_GUARD_ALLOW_COMPACTION: "1" });
   assert.equal(await h.handlers.get("session_before_compact")({ reason: "threshold", signal: new AbortController().signal }, h.ctx), undefined);
   assert.equal(await h.handlers.get("session_before_compact")({ reason: "overflow", signal: new AbortController().signal }, h.ctx), undefined);
@@ -318,7 +325,7 @@ test("automatic compaction opt-out allows threshold and overflow", async () => {
 });
 
 test("manual compaction remains allowed without opening a later normal request", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(239360), cwd);
   const signal = new AbortController().signal;
   assert.equal(h.ctx.signal, undefined);
@@ -339,7 +346,7 @@ test("manual compaction remains allowed without opening a later normal request",
 });
 
 test("session replacement resets warning and guard state", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(160000), cwd, { model: { provider: "anthropic", id: "claude-3" } });
   await h.handlers.get("turn_start")({}, h.ctx);
   await h.handlers.get("session_start")({ reason: "resume" }, h.ctx);
@@ -350,7 +357,7 @@ test("session replacement resets warning and guard state", async () => {
 const checkpointText = (task) => `# Checkpoint\n## Task\n${task}\n## Vincoli\nKeep data\n## Stato\nIn progress\n## Verifica\nTests pending\n## Prossimo step\nRun tests\n`;
 
 test("parallel sessions isolate checkpoint paths, read caches, logs and locks", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-isolation-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-isolation-"));
   const file = join(cwd, "source.txt");
   await writeFile(file, "source\n");
   const instances = [harness(usage(1), cwd), harness(usage(1), cwd)];
@@ -372,7 +379,7 @@ test("parallel sessions isolate checkpoint paths, read caches, logs and locks", 
 });
 
 test("state directory override writes checkpoint and lock only under its private base", async () => {
-  const parent = await mkdtemp(join(tmpdir(), "context-guard-state-"));
+  const parent = await tempDir(join(tmpdir(), "context-guard-state-"));
   const cwd = join(parent, "project");
   const base = join(parent, "external-state");
   await mkdir(cwd);
@@ -394,7 +401,7 @@ test("state directory override writes checkpoint and lock only under its private
 });
 
 test("simulated restart does not project an earlier checkpoint and fails safe", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-restart-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-restart-"));
   const task = "Restart task";
   const branch = () => [{ type: "message", message: { role: "user", content: task } }];
   const previous = harness(usage(1), cwd);
@@ -416,9 +423,9 @@ test("simulated restart does not project an earlier checkpoint and fails safe", 
 });
 
 test("coding aliases use one million window and 200k cliff cap", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-alias-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-alias-"));
   for (const id of ["coding-200k", "coding-fallback-200k"]) {
-    const h = harness(usage(176000, 1000000), cwd, { model: { provider: "Omniroute-MacMini", id, contextWindow: 1000000 } });
+    const h = harness(usage(176000, 1000000), cwd, { model: { provider: "example", id, contextWindow: 1000000 } });
     await h.commands.get("context-guard").handler([], h.ctx);
     assert.match(h.notifications.at(-1).message, /priceCliffCap 200[.,]000, effectiveLimit 200000/);
     await h.handlers.get("before_provider_request")({}, h.ctx);
@@ -427,7 +434,7 @@ test("coding aliases use one million window and 200k cliff cap", async () => {
 });
 
 test("checkpoint projection preserves exact task and tool pairs with high canonical usage", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-projection-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-projection-"));
   const h = harness(usage(240000), cwd);
   const task = "Implement the exact task";
   h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
@@ -446,7 +453,7 @@ test("checkpoint projection preserves exact task and tool pairs with high canoni
 });
 
 test("checkpoint cache clear is counted as invalidated in /context-guard", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-invalidated-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-invalidated-"));
   const file = join(cwd, "read-me.txt");
   await writeFile(file, "first line\nsecond line\n", "utf8");
   const h = harness(usage(1000), cwd);
@@ -466,7 +473,7 @@ test("checkpoint cache clear is counted as invalidated in /context-guard", async
 });
 
 test("image and media requests remain UNKNOWN and fail closed", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-media-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-media-"));
   for (const type of ["image", "audio", "video"]) {
     const h = harness(usage(1), cwd);
     await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "system" }, { role: "user", content: [{ type, data: "abc" }] }] }, h.ctx);
@@ -477,7 +484,7 @@ test("image and media requests remain UNKNOWN and fail closed", async () => {
 });
 
 test("softReset projects verified checkpoint on estimated request, not canonical usage", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-soft-reset-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-soft-reset-"));
   const h = harness(usage(1), cwd);
   const task = "Exact task";
   h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
@@ -499,7 +506,7 @@ test("softReset projects verified checkpoint on estimated request, not canonical
 });
 
 test("byte estimate uses token units and checkpoint never projects unattested context", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-units-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-units-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const h = harness(usage(9051, 32768), cwd, { model: { provider: "unknown", id: "model", contextWindow: 32768 } });
   const task = "Read the file";
@@ -523,7 +530,7 @@ test("byte estimate uses token units and checkpoint never projects unattested co
 });
 
 test("/context-guard off bypasses hooks, on restores them, state is per session", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(250000), cwd, { model: { provider: "openai", id: "gpt-4o" } });
   const messages = [{ role: "system", content: "s" }];
   await h.handlers.get("context_with_system")({ messages }, h.ctx);
@@ -544,7 +551,7 @@ test("/context-guard off bypasses hooks, on restores them, state is per session"
 });
 
 test("/context-guard cap overrides limit, recalculates thresholds, auto restores", async () => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-"));
   const h = harness(usage(10000), cwd, { model: { provider: "openai", id: "gpt-4o" } });
   const cmd = h.commands.get("context-guard").handler;
   await cmd("cap 100000", h.ctx);
@@ -571,7 +578,7 @@ test("/context-guard cap overrides limit, recalculates thresholds, auto restores
 
 
 test("cap auto clears a prior hard stop and restores automatic thresholds", async (t) => {
-  const cwd = await mkdtemp(join(tmpdir(), "context-guard-cap-recovery-"));
+  const cwd = await tempDir(join(tmpdir(), "context-guard-cap-recovery-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const h = harness(usage(90000), cwd);
   const command = h.commands.get("context-guard").handler;
@@ -591,10 +598,11 @@ test("cap auto clears a prior hard stop and restores automatic thresholds", asyn
   assert.equal(h.wasAborted(), false);
 });
 
-test("external state isolates checkpoint and spill from SILASILTI cwd", async (t) => {
-  if (process.platform !== "win32") return t.skip("SILASILTI is a Windows-specific target");
-  const cwd = "D:\\repos\\SILASILTI";
-  const base = await mkdtemp(join(tmpdir(), "context-guard-silasilti-"));
+test("external state isolates checkpoint and spill from a Git cwd", async (t) => {
+  const cwd = await tempDir(join(tmpdir(), "context-guard-repo-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await promisify(execFileCallback)("git", ["init", "--quiet", cwd]);
+  const base = await tempDir(join(tmpdir(), "context-guard-silasilti-"));
   t.after(() => rm(base, { recursive: true, force: true }));
   const exclude = join(cwd, ".git", "info", "exclude");
   const originalExclude = await readFile(exclude);

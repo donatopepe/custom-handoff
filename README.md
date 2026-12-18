@@ -1,6 +1,6 @@
 # Pi context guard
 
-Local Pi extension. Load it explicitly from this project:
+Local Pi extension. For a permanent Windows installation with private state outside repositories, see [INSTALL.md](INSTALL.md). To load it temporarily from this project:
 
 ```sh
 pi --extension ./.pi/extensions/context-guard.mjs
@@ -16,11 +16,11 @@ Use `/context-guard` to inspect estimated usage, model/profile, limits, and comp
 - `CTX_GUARD_PROFILE=auto|openai|claude` selects a profile. `CTX_GUARD_RESET_TOKENS`, `CTX_GUARD_WARN_TOKENS`, and `CTX_GUARD_STOP_TOKENS` override thresholds when they are positive safe integers in strictly increasing order below the effective limit. Invalid settings report an error and use automatic thresholds where valid.
 - Automatic `threshold` and `overflow` compaction is cancelled at every usage level by default. Explicit `/compact` remains allowed. Set `PI_CONTEXT_GUARD_ALLOW_COMPACTION=1` to allow automatic compaction.
 
-At the hard stop, the extension records a handoff marker in an existing `AGENT_STATE.md` and calls Pi's public `ctx.abort()` immediately before provider transport. The abort is best effort, not a guaranteed transport barrier. Lock or state-file failures are reported; the request is still aborted.
+At the hard stop, the extension calls Pi's public `ctx.abort()` immediately before provider transport. The abort is best effort, not a guaranteed transport barrier. `/checkpoint` writes a structured session checkpoint when its task anchor can be verified.
 
 ## Limitations
 
-Pi's context usage combines provider-reported usage with estimates for projected messages. It is not exact tokenization of the final provider payload and does not include later extension or payload transforms. Custom providers may ignore `ctx.abort()`. The extension does not create `AGENT_STATE.md`; maintaining a fresh-session handoff remains the user's responsibility.
+Pi's context usage combines provider-reported usage with estimates for projected messages. It is not exact tokenization of the final provider payload and does not include later extension or payload transforms. Custom providers may ignore `ctx.abort()`. Checkpoints do not attest semantic coverage, and automatic context projection is not implemented.
 
 ## Verification
 
@@ -29,4 +29,4 @@ node --check .pi/extensions/context-guard.mjs
 npm test
 ```
 
-The test suite covers profile selection and thresholds, unavailable usage, session reset, handoff persistence/failure, automatic compaction cancellation/opt-out, and manual compaction.
+The test suite covers context guard and session tools, including output spill and checkpoint behavior.
