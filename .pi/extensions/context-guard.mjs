@@ -220,12 +220,12 @@ function balanced(messages) {
 function estimate(messages) {
   if (!Array.isArray(messages) || messages[0]?.role !== "system") return null;
   try {
-    // Serialized UTF-8 bytes plus per-message overhead is a conservative heuristic,
-    // not a tokenizer or a bound on provider-added prompt/tool/image overhead.
+    // Approximate tokens at four serialized UTF-8 bytes per token, including
+    // per-message overhead. This is not a tokenizer or a safety bound.
     const json = JSON.stringify(messages);
     if (!json || /"type"\s*:\s*"(?:image|audio|video)"/i.test(json)) return null;
-    const value = Buffer.byteLength(json, "utf8") + messages.length * 64;
-    return Number.isSafeInteger(value) ? value : null;
+    const bytes = Buffer.byteLength(json, "utf8") + messages.length * 64;
+    return Number.isSafeInteger(bytes) ? Math.ceil(bytes / 4) : null;
   } catch { return null; }
 }
 
@@ -387,7 +387,7 @@ export default function contextGuard(pi) {
       const window = status.window === null ? "not exposed" : formatTokens(status.window);
       const cap = status.cap === null ? "none" : formatTokens(status.cap);
       const unavailable = status.state === "unavailable" ? `usage or thresholds unavailable; ${status.valid ? "context usage cannot be assessed" : "valid thresholds cannot fit; requests are aborted safely"}.` : "";
-      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead, not a tokenizer or guaranteed provider bound; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
+      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead divided by 4, approximate tokens, not a tokenizer or guaranteed provider bound; canonical usage may omit next payload additions; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
     },
   });
 }

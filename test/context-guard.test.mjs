@@ -482,7 +482,7 @@ test("softReset projects verified checkpoint on estimated request, not canonical
   const task = "Exact task";
   h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
   const messages = (size) => [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(size) }, { role: "user", content: task }, { role: "assistant", content: [{ type: "toolCall", id: "call", name: "read", arguments: {} }] }, { role: "toolResult", toolCallId: "call", content: [{ type: "text", text: "result" }] }];
-  const above = messages(185000);
+  const above = messages(740000);
   assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), true);
@@ -494,6 +494,30 @@ test("softReset projects verified checkpoint on estimated request, not canonical
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), false);
   assert.equal(await h.handlers.get("context_with_system")({ messages: above }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+});
+
+test("byte estimate uses token units and checkpoint never projects unattested context", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-units-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const h = harness(usage(9051, 32768), cwd, { model: { provider: "unknown", id: "model", contextWindow: 32768 } });
+  const task = "Read the file";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  const messages = [{ role: "system", content: "x".repeat(37000) }, { role: "user", content: task }];
+  const original = structuredClone(messages);
+  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.match(h.notifications.at(-1).message, /Checkpoint saved/);
+  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
+  assert.deepEqual(messages, original);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.match(h.notifications.at(-1).message, /checkpoint does not attest semantic coverage/);
+  assert.match(h.notifications.at(-1).message, /Hooks\/projections\/checkpoints\/aborts 2\/0\/1\/0/);
+  assert.match(h.notifications.at(-1).message, /"invalidated":0/);
+  h.setUsage(usage(28835, 32768));
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), true);
 });

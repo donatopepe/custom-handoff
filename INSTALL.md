@@ -119,14 +119,14 @@ Atteso: nessun output (può comparire un warning LF/CRLF su Windows, non è un e
 npm test
 # equivale a: node --test test/context-guard.test.mjs test/context-session-tools.test.mjs
 ```
-Atteso: `tests 37`, `pass 37`, `fail 0`.
+Atteso: `tests 42`, `pass 42`, `fail 0`.
 
 In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/context-guard`. Atteso: notifica `Context guard: enabled true; capOverride auto; state ok|warning|...` con `Automatic compaction disabled; manual /compact allowed; abort BEST-EFFORT.` Se imposti `CTX_GUARD_STATE_DIR`, `state` punta lì e `protection` dice `state dir override`.
 
 ## 6. Limiti noti e troubleshooting
 
 - **Hard stop**: oltre la soglia `hardStop` (88% di default) l'estensione chiama `ctx.abort()` prima della richiesta al provider. È `BEST-EFFORT`: provider custom possono ignorarlo.
-- **Stima token euristica**: byte UTF-8 del JSON dei messaggi + 64 per messaggio. Tipicamente più alta del conteggio canonico di Pi; non è un tokenizer. Immagini/audio/video: `UNKNOWN`.
+- **Stima token euristica**: byte UTF-8 del JSON dei messaggi + 64 per messaggio, divisi per 4 e arrotondati per eccesso. Non è un tokenizer né un limite garantito: può sottostimare o sovrastimare il payload. Anche `getContextUsage()` usa dati e stime della sessione e non garantisce il conteggio completo del prossimo payload. Immagini/audio/video: `UNKNOWN`.
 - **Media `UNKNOWN`**: se la stima o l'uso canonico non sono verificabili, `/context-guard` mostra `UNKNOWN` e le richieste sono interrotte per sicurezza.
 - **Nessuna proiezione automatica**: il checkpoint non attesta copertura semantica; la proiezione/reset automatico non è implementato (la soglia softReset è solo di reporting e, se superata senza proiezione, blocca la richiesta). Soglie non valide = richieste abortite.
 - **`400 context_length_exceeded` / `HTTP 502` da auto-compaction** su sessioni già oltre il cap: la summarization riceve l'intera sessione e fallisce. Non insistere: apri una sessione pulita (`/new`), usa `/checkpoint` prima di saturare, lascia disattivata la compaction automatica (default) o devia la summarization su un modello con finestra più grande.
