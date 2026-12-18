@@ -497,3 +497,50 @@ test("softReset projects verified checkpoint on estimated request, not canonical
   await h.handlers.get("before_provider_request")({}, h.ctx);
   assert.equal(h.wasAborted(), true);
 });
+
+test("/context-guard off bypasses hooks, on restores them, state is per session", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const h = harness(usage(250000), cwd, { model: { provider: "openai", id: "gpt-4o" } });
+  const messages = [{ role: "system", content: "s" }];
+  await h.handlers.get("context_with_system")({ messages }, h.ctx);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  h.resetAbort();
+  await h.commands.get("context-guard").handler("off", h.ctx);
+  assert.match(h.notifications.at(-1).message, /DISABLED/);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), false);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.match(h.notifications.at(-1).message, /enabled false/);
+  await h.commands.get("context-guard").handler("on", h.ctx);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.match(h.notifications.at(-1).message, /enabled true/);
+});
+
+test("/context-guard cap overrides limit, recalculates thresholds, auto restores", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-"));
+  const h = harness(usage(10000), cwd, { model: { provider: "openai", id: "gpt-4o" } });
+  const cmd = h.commands.get("context-guard").handler;
+  await cmd("cap 100000", h.ctx);
+  let msg = h.notifications.at(-1).message;
+  assert.match(msg, /capOverride 100000/);
+  assert.match(msg, /effectiveLimit 100000 /);
+  assert.match(msg, /softReset 68[.,]000, warn 75[.,]000, hardStop 88[.,]000/);
+  await cmd("cap auto", h.ctx);
+  msg = h.notifications.at(-1).message;
+  assert.match(msg, /capOverride auto/);
+  assert.match(msg, /effectiveLimit 272000 /);
+  const before = h.notifications.length;
+  await cmd("cap abc", h.ctx);
+  await cmd("cap", h.ctx);
+  await cmd("bogus", h.ctx);
+  assert.equal(h.notifications.length, before + 3);
+  assert.ok(h.notifications.slice(before).every((n) => n.type === "error" && /Usage/.test(n.message)));
+  await cmd("cap 100000", h.ctx);
+  h.setUsage(usage(90000));
+  await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "s" }] }, h.ctx);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+});

@@ -99,6 +99,8 @@ function createSession(ctx, metadata, overrideSetting) {
   const id = `${digest}-${makeNonce()}`;
   const session = {
     id,
+    enabled: true,
+    capOverride: null,
     stateDirectoryOverride: override.configured,
     stateDirectoryError: override.error,
     stateBase: override.path,
@@ -625,6 +627,7 @@ function deleteReadRecord(session, canonical) {
 }
 
 async function handleToolResult(event, ctx, session) {
+  if (!session.enabled) return;
   session.stats.outputCap.results++;
   const limits = getLimitsAndRecord(session);
   maybeWarnLimits(ctx, session, limits);
@@ -747,6 +750,14 @@ export function installSessionTools(pi) {
     current.stats.rereadStub.cacheEntries = 0;
   }
 
+  function setEnabled(ctx, enabled) {
+    session(ctx).enabled = enabled;
+  }
+
+  function isEnabled(ctx) {
+    return session(ctx).enabled;
+  }
+
   function report(ctx) {
     const current = session(ctx);
     const limits = getLimitsAndRecord(current);
@@ -795,5 +806,5 @@ export function installSessionTools(pi) {
     }
   });
 
-  return { session, report, resetReads };
+  return { session, report, resetReads, setEnabled, isEnabled };
 }

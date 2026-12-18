@@ -60,7 +60,7 @@ function validThresholds(thresholds, effectiveLimit) {
     && thresholds.hardStop < effectiveLimit;
 }
 
-function thresholdsFor(effectiveLimit) {
+function thresholdsFor(effectiveLimit, capReduced = false) {
   const automatic = {
     softReset: Math.floor(effectiveLimit * 0.68),
     warn: Math.floor(effectiveLimit * 0.75),
@@ -84,23 +84,30 @@ function thresholdsFor(effectiveLimit) {
   }
 
   const hasOverrides = Object.values(raw).some((value) => value !== undefined);
+  const warnings = capReduced && hasOverrides
+    ? ["session cap is active; CTX_GUARD_*_TOKENS retain threshold precedence"]
+    : [];
   if (errors.length === 0 && hasOverrides) {
     const requested = { ...automatic, ...overrides };
     if (!validThresholds(requested, effectiveLimit)) {
       errors.push(`thresholds must satisfy 0 < softReset < warn < hardStop < effectiveLimit (${effectiveLimit})`);
+      if (capReduced) {
+        errors.push("session cap conflicts with CTX_GUARD_*_TOKENS; env thresholds retain precedence and requests are aborted safely");
+        return { ...requested, thresholdSource: "env-override", errors, warnings, available: false };
+      }
     } else {
-      return { ...requested, thresholdSource: "env-override", errors, available: true };
+      return { ...requested, thresholdSource: "env-override", errors, warnings, available: true };
     }
   }
 
   if (!validThresholds(automatic, effectiveLimit)) {
     errors.push(`effectiveLimit ${effectiveLimit} cannot fit positive ordered softReset, warn, and hardStop thresholds`);
-    return { softReset: null, warn: null, hardStop: null, thresholdSource: "automatic", errors, available: false };
+    return { softReset: null, warn: null, hardStop: null, thresholdSource: "automatic", errors, warnings, available: false };
   }
-  return { ...automatic, thresholdSource: "automatic", errors, available: true };
+  return { ...automatic, thresholdSource: "automatic", errors, warnings, available: true };
 }
 
-function effectiveLimits(ctx, settings, usage) {
+function effectiveLimits(ctx, settings, usage, capOverride = null) {
   const modelWindow = ctx?.model?.contextWindow;
   const usageWindow = usage?.contextWindow;
   const validModelWindow = Number.isSafeInteger(modelWindow) && modelWindow > 0;
@@ -108,35 +115,40 @@ function effectiveLimits(ctx, settings, usage) {
   const windows = [validModelWindow ? modelWindow : null, validUsageWindow ? usageWindow : null].filter(Number.isSafeInteger);
   const hasWindow = windows.length > 0;
   const contextWindow = hasWindow ? Math.min(...windows) : null;
-  const effectiveLimit = hasWindow
+  const baseLimit = hasWindow
     ? Math.min(contextWindow, settings.priceCliffCap ?? contextWindow)
     : FALLBACK_LIMIT;
+  const effectiveLimit = capOverride === null ? baseLimit : Math.min(capOverride, baseLimit);
+  const capReduced = effectiveLimit < baseLimit;
   const windowSource = validModelWindow && validUsageWindow && modelWindow !== usageWindow
     ? "model-metadata+usage-window"
     : validUsageWindow && !validModelWindow
       ? "usage-window"
       : "model-metadata";
   const capOrigin = settings.profileSource === "override env" ? "profile-override-cap" : "cliff-cap";
-  const origin = !hasWindow
+  const baseOrigin = !hasWindow
     ? "fallback"
     : settings.priceCliffCap !== null && contextWindow > settings.priceCliffCap
       ? `${windowSource}+${capOrigin}`
       : windowSource;
-  const thresholds = thresholdsFor(effectiveLimit);
+  const origin = capReduced ? `${baseOrigin}+session-cap` : baseOrigin;
+  const thresholds = thresholdsFor(effectiveLimit, capReduced);
   return {
     contextWindow,
     effectiveLimit,
+    capOverride,
+    capReduced,
     origin,
     ...thresholds,
     errors: [...settings.errors, ...thresholds.errors],
   };
 }
 
-function inspect(ctx) {
+function inspect(ctx, capOverride = null) {
   const model = identifyModel(ctx);
   const settings = profileFromEnvironment(model);
   const usage = ctx.getContextUsage?.();
-  const limits = effectiveLimits(ctx, settings, usage);
+  const limits = effectiveLimits(ctx, settings, usage, capOverride);
   const tokens = usage?.tokens;
   let state = "unavailable";
   if (limits.available && Number.isSafeInteger(tokens) && tokens >= 0) {
@@ -167,8 +179,8 @@ function modelLabel(settings) {
 
 const HEADINGS = ["Task", "Vincoli", "Stato", "Verifica", "Prossimo step"];
 
-function limits(ctx) {
-  const status = inspect(ctx);
+function limits(ctx, capOverride = null) {
+  const status = inspect(ctx, capOverride);
   return { ...status, usage: ctx.getContextUsage?.(), label: modelLabel(status), window: status.contextWindow, cap: status.priceCliffCap, effective: status.effectiveLimit, thresholds: [status.softReset, status.warn, status.hardStop], valid: status.available };
 }
 
@@ -252,6 +264,7 @@ export default function contextGuard(pi) {
   let warned = false;
   let counts = { hooks: 0, projections: 0, checkpoints: 0, aborts: 0 };
   const notify = (ctx, message, level = "info") => ctx.ui?.notify?.(message, level);
+  const capOf = (ctx) => tools.session(ctx).capOverride;
 
   pi.on("session_start", () => {
     warned = false;
@@ -265,7 +278,8 @@ export default function contextGuard(pi) {
 
   pi.on("model_select", () => { warned = false; });
   pi.on("turn_start", (_event, ctx) => {
-    const status = limits(ctx);
+    if (!tools.isEnabled(ctx)) return;
+    const status = limits(ctx, capOf(ctx));
     if (status.state === "warning" && !warned) {
       warned = true;
       notify(ctx, `Context guard warning: warn ${formatTokens(status.warn)}.`, "warning");
@@ -273,8 +287,9 @@ export default function contextGuard(pi) {
   });
 
   pi.on("context_with_system", async (event, ctx) => {
+    if (!tools.isEnabled(ctx)) return;
     counts.hooks++;
-    const status = limits(ctx);
+    const status = limits(ctx, capOf(ctx));
     const messages = event.messages;
     let candidate = messages;
     let reason = "no verified checkpoint";
@@ -302,8 +317,8 @@ export default function contextGuard(pi) {
   });
 
   pi.on("before_provider_request", (_event, ctx) => {
-    if (manualCompaction) return;
-    const status = limits(ctx);
+    if (manualCompaction || !tools.isEnabled(ctx)) return;
+    const status = limits(ctx, capOf(ctx));
     const canonical = Number.isSafeInteger(status.usage?.tokens) && status.usage.tokens >= 0 ? status.usage.tokens : null;
     const projected = lastEstimate;
     const unknown = !status.valid || projected === null || (!lastProjected && canonical === null);
@@ -353,15 +368,26 @@ export default function contextGuard(pi) {
 
   pi.registerCommand("context-guard", {
     description: "Show session context guard status",
-    handler: async (_args, ctx) => {
-      const status = limits(ctx);
+    handler: async (args, ctx) => {
+      const [sub, value, ...extra] = String(args ?? "").trim().split(/\s+/).filter(Boolean);
+      if (sub === "on" || sub === "off") {
+        if (value) return notify(ctx, "Usage: /context-guard [on|off|cap <positive integer|auto>]", "error");
+        tools.setEnabled(ctx, sub === "on");
+        return notify(ctx, `Context guard ${sub === "on" ? "enabled" : "DISABLED"} for this session (enabled=${sub === "on"}).`, sub === "on" ? "info" : "warning");
+      }
+      if (sub) {
+        const cap = value === "auto" ? null : positiveSafeInteger(value);
+        if (sub !== "cap" || !value || extra.length || (value !== "auto" && cap === null)) return notify(ctx, "Usage: /context-guard [on|off|cap <positive integer|auto>]", "error");
+        tools.session(ctx).capOverride = cap;
+      }
+      const status = limits(ctx, capOf(ctx));
       const report = tools.report(ctx);
       const canonical = status.usage?.tokens ?? "UNKNOWN";
       if (status.errors.length) notify(ctx, `Context guard configuration error: ${status.errors.join("; ")}.`, "error");
       const window = status.window === null ? "not exposed" : formatTokens(status.window);
       const cap = status.cap === null ? "none" : formatTokens(status.cap);
       const unavailable = status.state === "unavailable" ? `usage or thresholds unavailable; ${status.valid ? "context usage cannot be assessed" : "valid thresholds cannot fit; requests are aborted safely"}.` : "";
-      notify(ctx, `Context guard: state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead, not a tokenizer or guaranteed provider bound; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
+      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${status.state}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. Projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead, not a tokenizer or guaranteed provider bound; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, status.state === "guard" || !status.valid ? "error" : status.state === "warning" ? "warning" : "info");
     },
   });
 }
