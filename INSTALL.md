@@ -81,14 +81,24 @@ Le variabili sono lette a runtime ma non esiste un comando per cambiarle: riavvi
 
 Registrati dall'estensione:
 
-- `/context-guard`: mostra stato, profilo, modello, limite effettivo, soglie, stima proiettata vs conteggio canonico, ID sessione, percorsi di stato/lock/log, contatori, protezione git, stato compaction automatica.
+- `/context-guard`: mostra `enabled <bool>; capOverride <n|auto>;` seguiti da stato, profilo, modello, limite effettivo, soglie, stima proiettata vs conteggio canonico, ID sessione, percorsi di stato/lock/log, contatori, protezione git, stato compaction automatica.
 - `/checkpoint <testo>`: scrive lo stato della sessione in `<id>.md` (nella dir di stato) e svuota la cache di rilettura. Il testo deve avere meno di 50 righe, max 16384 byte, iniziare con `# Checkpoint` e contenere esattamente le 5 sezioni non vuote, in quest'ordine: `## Task`, `## Vincoli`, `## Stato`, `## Verifica`, `## Prossimo step`. Il contenuto di `## Task` deve coincidere **esattamente** con un messaggio utente del branch corrente, altrimenti: `UNKNOWN: task anchor cannot be verified; checkpoint not written.`
 
 Non registrato dall'estensione:
 
 - `/compact`: comando integrato di Pi; l'estensione lo lascia sempre passare (solo la compaction automatica viene annullata).
 
-Non esistono comandi slash per disattivare l'estensione né per cambiare a caldo cap o soglie. Per disattivarla: avvia `pi` senza `--extension` / rimuovila da `settings.json`. Per cambiare cap: variabili sopra + riavvio.
+Sottocomandi di `/context-guard` (stato isolato per sessione, non persistente al riavvio):
+
+- `/context-guard off`: disattiva il guard per la sessione corrente; vengono saltati `tool_result`, `context_with_system`, `turn_start` e `before_provider_request` (quindi anche `ctx.abort()`). Notifica: `Context guard DISABLED for this session (enabled=false).`
+- `/context-guard on`: lo riattiva. Notifica: `Context guard enabled for this session (enabled=true).`
+- `/context-guard cap <intero positivo>`: fissa il cap della sessione (mai sopra il limite base del modello/profilo) e ricalcola subito le soglie `reset`/`warn`/`stop`. Esempio: `/context-guard cap 100000`.
+- `/context-guard cap auto`: torna alla policy automatica.
+- Argomenti non validi (es. `cap abc`, `cap` senza valore, sottocomando sconosciuto): errore `Usage: /context-guard [on|off|cap <positive integer|auto>]`.
+
+Nota: se sono impostate `CTX_GUARD_*_TOKENS`, hanno precedenza sulle soglie; con un cap sessione incompatibile le richieste vengono abortite per sicurezza.
+
+Non esiste un comando per cambiare le variabili d'ambiente a caldo né per disattivare l'estensione in modo permanente: per quello avvia `pi` senza `--extension` / rimuovila da `settings.json`.
 
 ## 5. Verifica funzionamento
 
@@ -111,7 +121,7 @@ npm test
 ```
 Atteso: `tests 37`, `pass 37`, `fail 0`.
 
-In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/context-guard`. Atteso: notifica `Context guard: state ok|warning|...` con `Automatic compaction disabled; manual /compact allowed; abort BEST-EFFORT.` Se imposti `CTX_GUARD_STATE_DIR`, `state` punta lì e `protection` dice `state dir override`.
+In Pi: avvia con `--extension ./.pi/extensions/context-guard.mjs`, esegui `/context-guard`. Atteso: notifica `Context guard: enabled true; capOverride auto; state ok|warning|...` con `Automatic compaction disabled; manual /compact allowed; abort BEST-EFFORT.` Se imposti `CTX_GUARD_STATE_DIR`, `state` punta lì e `protection` dice `state dir override`.
 
 ## 6. Limiti noti e troubleshooting
 
