@@ -1,0 +1,10 @@
+node_modules/
+.pi/logs/
+.pi/state/
+.env
+.env.*
+*.lock
+!package-lock.json
+!npm-shrinkwrap.json
+!yarn.lock
+!pnpm-lock.yaml
