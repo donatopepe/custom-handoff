@@ -445,6 +445,26 @@ test("checkpoint projection preserves exact task and tool pairs with high canoni
   assert.match(h.notifications.at(-1).message, /semantic coverage/);
 });
 
+test("checkpoint cache clear is counted as invalidated in /context-guard", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "context-guard-invalidated-"));
+  const file = join(cwd, "read-me.txt");
+  await writeFile(file, "first line\nsecond line\n", "utf8");
+  const h = harness(usage(1000), cwd);
+  const task = "Count invalidated reads";
+  h.ctx.sessionManager.getBranch = () => [{ type: "message", message: { role: "user", content: task } }];
+  const cache = () => {
+    const message = h.notifications.at(-1).message;
+    return { entries: Number(/"cacheEntries":(\d+)/.exec(message)?.[1]), invalidated: Number(/"invalidated":(\d+)/.exec(message)?.[1]) };
+  };
+  await h.handlers.get("tool_result")({ toolName: "read", toolCallId: "read-1", input: { path: file }, content: [{ type: "text", text: "first line\nsecond line\n" }], isError: false }, h.ctx);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.deepEqual(cache(), { entries: 1, invalidated: 0 });
+  await h.commands.get("checkpoint").handler(checkpointText(task), h.ctx);
+  assert.match(h.notifications.at(-1).message, /read cache cleared/);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.deepEqual(cache(), { entries: 0, invalidated: 1 });
+});
+
 test("image and media requests remain UNKNOWN and fail closed", async () => {
   const cwd = await mkdtemp(join(tmpdir(), "context-guard-media-"));
   for (const type of ["image", "audio", "video"]) {

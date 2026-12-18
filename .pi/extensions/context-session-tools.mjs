@@ -742,6 +742,7 @@ export function installSessionTools(pi) {
 
   function resetReads(ctx) {
     const current = session(ctx);
+    current.stats.rereadStub.invalidated += current._cache.reads.size;
     current._cache.reads.clear();
     current.stats.rereadStub.cacheEntries = 0;
   }
