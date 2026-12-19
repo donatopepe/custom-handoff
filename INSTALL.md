@@ -18,6 +18,26 @@ File necessari (importati a catena da `context-guard.mjs`):
 
 `context-guard-policy.mjs` non viene caricato dall'estensione: è usato solo dai test.
 
+### Sessioni Pi nel progetto
+
+Pi salva la cronologia in file `.jsonl` e sceglie la directory prima di caricare l'estensione. Il guard salva nel file Pi anche il confine FIFO: non può spostare da solo la sessione selezionata. Per usare una nuova sessione nella cartella da cui avvii Pi:
+
+```sh
+pi --session-dir .pi/state/pi-sessions
+```
+
+In alternativa, unisci questa impostazione a `~/.pi/agent/settings.json`, senza sovrascrivere le altre impostazioni. Il percorso relativo vale per ogni directory da cui avvii Pi:
+
+```json
+{
+  "sessionDir": ".pi/state/pi-sessions"
+}
+```
+
+Puoi invece impostarla in `.pi/settings.json` per un singolo progetto: quel file prevale sulle impostazioni globali. Questo repository la contiene già; un pacchetto installato globalmente non modifica le impostazioni degli altri progetti. `--session-dir` e `PI_CODING_AGENT_SESSION_DIR` hanno precedenza. La directory deve essere scrivibile: il fatto che sia il progetto corrente non garantisce i permessi. Aggiungi `.pi/state/` e `.pi/logs/` al `.gitignore` di ogni progetto: sessioni e output possono contenere dati sensibili. Su macOS/Linux avvia Pi dopo `umask 077` per limitare i permessi dei nuovi file e delle nuove directory; controlla separatamente quelli già esistenti. Lo stato e i log del guard sono già nel progetto per default, salvo `CTX_GUARD_STATE_DIR`.
+
+Le sessioni esistenti non vengono spostate automaticamente. Un `--session <vecchio-percorso>` continua ad aprire quel file e richiede i relativi permessi. `/context-guard` mostra `Pi session file` separatamente da `state`, `lock` e `logs` del guard. Se un file preesistente restituisce `EACCES`, verifica proprietà, permessi e ACL sulla macchina interessata prima di recuperarne la cronologia; non cancellarlo.
+
 ### Windows: installazione globale isolata
 
 Dalla root del repository, in PowerShell, copia i due moduli in una cartella dedicata e configura una directory privata fuori dai repository. Controlla prima eventuali registrazioni o copie precedenti: usa una sola istanza dell'estensione, altrimenti gli hook possono essere eseguiti più volte.

@@ -8,6 +8,16 @@ pi --extension ./.pi/extensions/context-guard.mjs
 
 Use `/context-guard` to inspect estimated usage, model/profile, limits, and compaction policy.
 
+## Project-local session files
+
+Pi owns the session JSONL files, including the guard's persistent FIFO markers. Pi selects their directory before extensions load; installing this package cannot change it globally. To store new sessions under the current project instead of `~/.pi/agent/sessions`, start Pi from a writable project directory with:
+
+```sh
+pi --session-dir .pi/state/pi-sessions
+```
+
+Alternatively, add `"sessionDir": ".pi/state/pi-sessions"` to `~/.pi/agent/settings.json` to select this path relative to the working directory for every project. A project's `.pi/settings.json` can override it; this repository already includes that setting. `--session-dir` and `PI_CODING_AGENT_SESSION_DIR` take precedence. Existing sessions are not moved; resuming an old path still requires access to it. `/context-guard` reports the Pi session file separately from its own state and log paths. Ignore `.pi/state/` and `.pi/logs/` in every Git project: transcripts and tool output can contain sensitive data. On macOS/Linux, `umask 077` before starting Pi restricts permissions on newly created session files and directories; check permissions on existing ones separately. Guard checkpoints and logs use the project by default unless `CTX_GUARD_STATE_DIR` is set. A working directory is not necessarily writable, so access errors still need resolving.
+
 ## Limits and configuration
 
 - Recognizes Claude/Anthropic and OpenAI/GPT/Codex model names. Unknown models use the Claude profile for thresholds but have no profile cap.

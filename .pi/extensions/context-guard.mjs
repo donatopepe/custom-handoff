@@ -377,9 +377,9 @@ export default function contextGuard(pi) {
       const hash = messageHash(messages[nextBoundary]);
       const occurrence = messages.slice(0, nextBoundary + 1).filter((message) => message.role !== "system" && messageHash(message) === hash).length;
       try { pi.appendEntry("context-guard-fifo", { hash, occurrence }); }
-      catch {
+      catch (error) {
         lastEstimate = null;
-        lastReason = "FIFO boundary could not be saved";
+        lastReason = `FIFO boundary could not be saved to the Pi session${error?.code ? ` (${error.code})` : ""}; check session file permissions`;
         return;
       }
     }
@@ -402,7 +402,7 @@ export default function contextGuard(pi) {
     const hard = projected !== null && projected >= status.thresholds[2] || !lastProjected && canonical !== null && canonical >= status.thresholds[2];
     if (unknown || hard) {
       counts.aborts++;
-      notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; request ~${projected ?? "UNKNOWN"} tokens (canonical ${canonical ?? "UNKNOWN"}), hardStop ${status.thresholds[2]}${hard ? "; system prompt, tools and the current turn alone exceed it: raise the cap with /context-guard cap auto" : ""}; abort BEST-EFFORT before transport.`, "error");
+      notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; request ~${projected ?? "UNKNOWN"} tokens (canonical ${canonical ?? "UNKNOWN"}), hardStop ${status.thresholds[2]}${hard ? "; consider /compact, /new or adjusting /context-guard cap" : ""}; abort BEST-EFFORT before transport.`, "error");
       ctx.abort?.();
     } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
       notify(ctx, "Context guard: warning threshold reached.", "warning");
@@ -463,6 +463,7 @@ export default function contextGuard(pi) {
       }
       const status = limits(ctx, capOf(ctx));
       const report = tools.report(ctx);
+      const sessionFile = ctx.sessionManager.getSessionFile?.() ?? "not persisted or unavailable";
       const fifoState = lastProjected && lastEstimate !== null ? (lastEstimate >= status.thresholds[2] ? "guard" : lastEstimate >= status.thresholds[1] ? "warning" : "ok") : status.state;
       const level = !status.valid || fifoState === "guard" ? "error" : fifoState === "warning" ? "warning" : "info";
       const canonical = status.usage?.tokens ?? "UNKNOWN";
@@ -470,7 +471,7 @@ export default function contextGuard(pi) {
       const window = status.window === null ? "not exposed" : formatTokens(status.window);
       const cap = status.cap === null ? "none" : formatTokens(status.cap);
       const unavailable = status.state === "unavailable" ? `usage or thresholds unavailable; ${status.valid ? "context usage cannot be assessed" : "valid thresholds cannot fit; requests are aborted safely"}.` : "";
-      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${fifoState}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. FIFO excluded ${lastRemoved} messages on last request; projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead divided by 4, approximate tokens, not a tokenizer or guaranteed provider bound; canonical usage may omit next payload additions; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, level);
+      notify(ctx, `Context guard: enabled ${tools.isEnabled(ctx)}; capOverride ${status.capOverride ?? "auto"}; state ${fifoState}; profile ${status.profile}; model ${status.label}; profileSource ${status.profileSource}, detectedContextWindow ${window}, priceCliffCap ${cap}, effectiveLimit ${status.effective} (${status.origin}); softReset ${formatTokens(status.softReset)}, warn ${formatTokens(status.warn)}, hardStop ${formatTokens(status.hardStop)} (${status.thresholdSource}); ${unavailable} ID ${report.id}; state ${report.statePath}; lock ${report.lockPath}; logs ${report.logDir}. FIFO excluded ${lastRemoved} messages on last request; projected ${lastEstimate ?? "UNKNOWN"}; canonical ${canonical}; ${lastReason}. Estimate is serialized UTF-8 bytes plus overhead divided by 4, approximate tokens, not a tokenizer or guaranteed provider bound; canonical usage may omit next payload additions; images UNKNOWN. Hooks/projections/checkpoints/aborts ${counts.hooks}/${counts.projections}/${counts.checkpoints}/${counts.aborts}; output cap ${JSON.stringify(report.outputCap)}; read cache ${JSON.stringify(report.rereadStub)}; protection ${report.gitProtection}. Pi session file ${sessionFile}. Automatic compaction ${process.env.PI_CONTEXT_GUARD_ALLOW_COMPACTION === "1" ? "allowed" : "disabled"}; manual /compact allowed; abort BEST-EFFORT.`, level);
     },
   });
 }

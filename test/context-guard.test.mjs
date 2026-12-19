@@ -95,6 +95,7 @@ function harness(contextUsage, cwd, environment = {}) {
     commands,
     ctx,
     entries,
+    setAppendEntry: (next) => { pi.appendEntry = next; },
     setUsage: (next) => { contextUsage = next; },
     wasAborted: () => aborted,
     resetAbort: () => { aborted = false; },
@@ -419,6 +420,22 @@ test("FIFO boundary survives restart and does not restore old context", async (t
   assert.equal(restarted.entries.length, 1);
   await restarted.handlers.get("before_provider_request")({}, restarted.ctx);
   assert.equal(restarted.wasAborted(), false);
+});
+
+test("FIFO reports Pi session write errors without advancing its boundary", async (t) => {
+  const cwd = await tempDir(join(tmpdir(), "context-guard-session-eacces-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const h = harness(usage(200000), cwd);
+  h.ctx.sessionManager.getSessionFile = () => join(cwd, ".pi", "state", "pi-sessions", "session.jsonl");
+  h.setAppendEntry(() => { throw Object.assign(new Error("permission denied"), { code: "EACCES" }); });
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "x".repeat(190000) }, { role: "user", content: "Current task" }];
+  assert.equal(await h.handlers.get("context_with_system")({ messages }, h.ctx), undefined);
+  assert.equal(h.entries.length, 0);
+  await h.handlers.get("before_provider_request")({}, h.ctx);
+  assert.equal(h.wasAborted(), true);
+  assert.match(h.notifications.at(-1).message, /UNKNOWN: FIFO boundary could not be saved to the Pi session \(EACCES\)/);
+  await h.commands.get("context-guard").handler("", h.ctx);
+  assert.ok(h.notifications.at(-1).message.includes(`Pi session file ${h.ctx.sessionManager.getSessionFile()}`));
 });
 
 test("coding aliases use one million window and 200k cliff cap", async () => {
