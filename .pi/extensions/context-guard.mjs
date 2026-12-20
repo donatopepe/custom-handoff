@@ -404,6 +404,12 @@ export default function contextGuard(pi) {
       counts.aborts++;
       notify(ctx, `Context guard ${hard ? "HARD STOP" : "UNKNOWN"}: ${lastReason}; request ~${projected ?? "UNKNOWN"} tokens (canonical ${canonical ?? "UNKNOWN"}), hardStop ${status.thresholds[2]}${hard ? "; consider /compact, /new or adjusting /context-guard cap" : ""}; abort BEST-EFFORT before transport.`, "error");
       ctx.abort?.();
+      if (hard && typeof ctx.compact === "function") {
+        manualCompaction = true;
+        notify(ctx, "Context guard: hard stop, starting automatic compaction.", "warning");
+        try { ctx.compact({ onError: () => { manualCompaction = false; } }); }
+        catch { manualCompaction = false; }
+      }
     } else if (projected >= status.thresholds[1] || !lastProjected && canonical !== null && canonical >= status.thresholds[1]) {
       notify(ctx, "Context guard: warning threshold reached.", "warning");
     } else if (projected >= status.thresholds[0] || !lastProjected && canonical !== null && canonical >= status.thresholds[0]) {
