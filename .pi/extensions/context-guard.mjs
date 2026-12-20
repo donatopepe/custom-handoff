@@ -224,12 +224,18 @@ function messageHash(message) {
 function estimate(messages) {
   if (!Array.isArray(messages) || messages[0]?.role !== "system") return null;
   try {
+    // Media parts: flat 1500 tokens each instead of failing closed.
+    let media = 0;
+    const replacer = (_key, value) => {
+      if (value && typeof value === "object" && /^(?:image|audio|video)$/i.test(value.type ?? "")) { media++; return { type: value.type }; }
+      return value;
+    };
     // Approximate tokens at four serialized UTF-8 bytes per token, including
     // per-message overhead. This is not a tokenizer or a safety bound.
-    const json = JSON.stringify(messages);
-    if (!json || /"type"\s*:\s*"(?:image|audio|video)"/i.test(json)) return null;
+    const json = JSON.stringify(messages, replacer);
+    if (!json) return null;
     const bytes = Buffer.byteLength(json, "utf8") + messages.length * 64;
-    return Number.isSafeInteger(bytes) ? Math.ceil(bytes / 4) : null;
+    return Number.isSafeInteger(bytes) ? Math.ceil(bytes / 4) + media * 1500 : null;
   } catch { return null; }
 }
 

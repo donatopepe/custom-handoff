@@ -512,14 +512,13 @@ test("checkpoint cache clear is counted as invalidated in /context-guard", async
   assert.deepEqual(cache(), { entries: 0, invalidated: 1 });
 });
 
-test("image and media requests remain UNKNOWN and fail closed", async () => {
+test("image and media requests use a flat token estimate and do not abort", async () => {
   const cwd = await tempDir(join(tmpdir(), "context-guard-media-"));
   for (const type of ["image", "audio", "video"]) {
     const h = harness(usage(1), cwd);
     await h.handlers.get("context_with_system")({ messages: [{ role: "system", content: "system" }, { role: "user", content: [{ type, data: "abc" }] }] }, h.ctx);
     await h.handlers.get("before_provider_request")({}, h.ctx);
-    assert.equal(h.wasAborted(), true, type);
-    assert.match(h.notifications.at(-1).message, /UNKNOWN/);
+    assert.equal(h.wasAborted(), false, type);
   }
 });
 
