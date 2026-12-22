@@ -370,9 +370,13 @@ export default function contextGuard(pi) {
     }
     const remaining = Math.ceil(bytes / 4);
     const factor = Math.max(1, (boundary < 0 ? knownCanonical : fifoBaseline) / (boundary < 0 ? original : remaining) || 1);
+    // Once over softReset, cut well below it so the boundary (and the provider's
+    // prompt cache prefix) then stays put for many turns.
+    const softReset = status.thresholds[0];
+    const target = Math.ceil(bytes / 4 * factor) >= softReset ? softReset * 0.7 : softReset;
     for (const indices of groups) {
       if (indices.at(-1) <= boundary) continue;
-      if (Math.ceil(bytes / 4 * factor) < status.thresholds[0]) break;
+      if (Math.ceil(bytes / 4 * factor) < target) break;
       if (indices.includes(lastUser) || indices.includes(lastMessage)) break;
       removeGroup(indices);
       nextBoundary = indices.at(-1);

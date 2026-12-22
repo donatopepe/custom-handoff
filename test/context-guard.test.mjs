@@ -676,3 +676,21 @@ test("external state isolates checkpoint and spill from a Git cwd", async (t) =>
   assert.deepEqual(await readFile(exclude), originalExclude);
   for (const name of ["state", "logs"]) await assert.rejects(lstat(join(cwd, ".pi", name)), { code: "ENOENT" });
 });
+
+test("FIFO cuts below softReset so the boundary stays put on following turns", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "guard-hysteresis-"));
+  const h = harness(usage(1, 32000), cwd, { model: { provider: "unknown", id: "m", contextWindow: 32000 } });
+  t.after(async () => { h.restoreEnvironment(); await rm(cwd, { recursive: true, force: true }); });
+  const messages = [{ role: "system", content: "s", timestamp: 0 }];
+  let id = 0;
+  const add = () => messages.push({ role: "user", content: `${++id} ${"x".repeat(4000)}`, timestamp: id });
+  const run = () => h.handlers.get("context_with_system")({ messages }, h.ctx);
+  while (id < 17) add();
+  const first = await run();
+  assert.ok(first, "expected a cut above softReset (16000)");
+  assert.ok(Buffer.byteLength(JSON.stringify(first.messages)) / 4 < 16000 * 0.7);
+  add();
+  const second = await run();
+  assert.equal(second.messages[1], first.messages[1]);
+  assert.equal(h.entries.length, 1);
+});
