@@ -2,7 +2,7 @@ import test, { afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFile as execFileCallback } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { promisify } from "node:util";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
@@ -349,4 +349,27 @@ test("session_start and changed filesystem session metadata rotate identity", as
   await lifecycle({ reason: "fork" }, instance.ctx);
   const afterFork = instance.tools.session(instance.ctx);
   assert.notEqual(newByMetadata.id, afterFork.id);
+});
+
+test("a symlinked project .pi is not followed and state goes to the user state directory", { skip: process.platform === "win32" }, async () => {
+  const cwd = await temporaryDirectory();
+  const target = await temporaryDirectory();
+  const home = await temporaryDirectory();
+  await symlink(target, join(cwd, ".pi"));
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    setLimits({ lines: 20 });
+    const h = harness(cwd);
+    await h.result(toolEvent({ content: [{ type: "text", text: "line\n".repeat(100) }] }));
+    assert.deepEqual(h.notifications.filter((n) => n.level === "error"), []);
+    const report = h.tools.report(h.ctx);
+    assert.equal(report.outputCap.spills, 1);
+    assert.equal(report.outputCap.spillErrors, 0);
+    const base = join(home, ".local", "state", "ctx-guard");
+    assert.ok((await lstat(join(base, "logs"))).isDirectory());
+    await assert.rejects(lstat(join(target, "logs")), { code: "ENOENT" });
+  } finally {
+    process.env.HOME = previousHome;
+  }
 });

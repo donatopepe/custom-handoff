@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { execFile as execFileCallback } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, lstatSync } from "node:fs";
+import { homedir } from "node:os";
 import { chmod, lstat, mkdir, open, readFile, realpath, rm, stat } from "node:fs/promises";
 import { promisify } from "node:util";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
@@ -92,9 +93,19 @@ function setSessionPaths(session) {
   }
 }
 
+// A symlinked project .pi (e.g. ~/.pi -> elsewhere) is never followed: state goes to a private user directory instead.
+function symlinkedPiFallback(cwd) {
+  try {
+    if (lstatSync(join(cwd, ".pi")).isSymbolicLink()) return join(homedir(), ".local", "state", "ctx-guard");
+  } catch {
+    // Missing or unreadable .pi keeps the project default and its own checks.
+  }
+  return undefined;
+}
+
 function createSession(ctx, metadata, overrideSetting) {
   const cwd = typeof ctx?.cwd === "string" && ctx.cwd.length > 0 ? resolve(ctx.cwd) : process.cwd();
-  const override = stateDirectorySetting(overrideSetting);
+  const override = stateDirectorySetting(overrideSetting ?? symlinkedPiFallback(cwd));
   const digest = createHash("sha256").update(metadata, "utf8").digest("hex").slice(0, 20);
   const id = `${digest}-${makeNonce()}`;
   const session = {

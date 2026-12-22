@@ -93,7 +93,7 @@ pi install git:github.com/donatopepe/custom-handoff
 pi --extension ./.pi/extensions/context-guard.mjs
 ```
 
-Senza `CTX_GUARD_STATE_DIR`, stato e log vengono creati nel progetto e può essere aggiornato `.git/info/exclude`. Imposta la variabile prima di avviare Pi per evitarlo.
+Senza `CTX_GUARD_STATE_DIR`, stato e log vengono creati nel progetto e può essere aggiornato `.git/info/exclude`. Imposta la variabile prima di avviare Pi per evitarlo. Se `<cwd>/.pi` è un symlink, non viene seguito: senza variabile, stato e log vanno in `~/.local/state/ctx-guard`.
 
 ## 3. Variabili d'ambiente
 
